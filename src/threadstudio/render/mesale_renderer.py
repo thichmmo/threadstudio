@@ -32,7 +32,7 @@ from fluent_blue.compatibility.qt import (
 from PyQt6.QtGui import QRadialGradient
 
 from ..core.models import LayoutConfig, SegmentItem
-from ..core.platform_utils import asset_path, subprocess_no_window_kwargs
+from ..core.platform_utils import asset_path, run_subprocess_safe
 
 _UI_FONT_FAMILY = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI"
 
@@ -386,7 +386,7 @@ def render_mesale_banner_overlay_asset(layout: LayoutConfig, out_dir: Path, fps:
         "-c:v", "png",
         str(out_mov),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, **subprocess_no_window_kwargs())
+    res = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=120)
     if res.returncode != 0:
         out_png = out_dir / "mesale_banner.png"
         static_img.save(str(out_png), "PNG")
@@ -585,7 +585,7 @@ def render_mesale_cta_showcase_mp4(dur_sec: float, w: int, h: int, out_mp4: Path
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "19", "-pix_fmt", "yuv420p",
         str(out_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=120, **subprocess_no_window_kwargs())
+    res = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=120)
     if res.returncode != 0:
         raise RuntimeError(f"Mê Sale CTA showcase failed: {res.stderr[-350:]}")
     return out_mp4

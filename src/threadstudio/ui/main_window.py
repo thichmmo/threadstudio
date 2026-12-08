@@ -1521,8 +1521,12 @@ class ThreadsStudioWindow(FluentWindow):
 
     def _synth_and_play_preview(self, text: str, voice_id: str, btn: Button) -> None:
         self._collect_live_settings()
+        self._audio_player.stop()
+        self._audio_player.setSource(QUrl())
         btn.set_loading(True)
-        preview_wav = self.settings.user_data_dir() / "preview_voice.wav"
+        slot = getattr(self, "_preview_slot", 0) ^ 1
+        self._preview_slot = slot
+        preview_wav = self.settings.user_data_dir() / f"preview_voice_{slot}.wav"
 
         def _worker() -> None:
             try:

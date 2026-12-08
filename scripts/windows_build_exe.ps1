@@ -37,7 +37,7 @@ $ShortcutBat = @'
 setlocal
 set "APP_DIR=%~dp0"
 if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $sc = $ws.CreateShortcut((Join-Path $desk 'Threads Studio Pro.lnk')); $sc.TargetPath = '%APP_DIR%\ThreadsStudioPro.exe'; $sc.WorkingDirectory = '%APP_DIR%'; $sc.IconLocation = '%APP_DIR%\ThreadsStudioPro.exe,0'; $sc.Save()"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -Path '%APP_DIR%' -Recurse -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue; $ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $sc = $ws.CreateShortcut((Join-Path $desk 'Threads Studio Pro.lnk')); $sc.TargetPath = '%APP_DIR%\ThreadsStudioPro.exe'; $sc.WorkingDirectory = '%APP_DIR%'; $sc.IconLocation = '%APP_DIR%\ThreadsStudioPro.exe,0'; $sc.Save()"
 echo Da tao bieu tuong Threads Studio Pro ngoai Man hinh Desktop!
 timeout /t 3
 '@

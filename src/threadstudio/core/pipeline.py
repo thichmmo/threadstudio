@@ -269,7 +269,7 @@ class BatchPipelineManager(QObject):
             self.job_finished.emit(job_id, str(final_mp4))
 
         except Exception as exc:
-            logger.error("[Job #%s] Lỗi khâu xuất video: %s", job_id, exc)
+            logger.exception("[Job #%s] Lỗi khâu xuất video: %s", job_id, exc)
             job.stage = JobStage.FAILED.value
             job.error_message = str(exc)
             job.status_detail = f"Lỗi: {exc}"

@@ -42,6 +42,12 @@ jobs:
           python -m pip install -r requirements.txt
           python -m pip install -e . --no-deps
 
+      - name: Verify parallel FFmpeg & WAV handling on native Windows (no WinError 32)
+        shell: pwsh
+        run: |
+          python -c "from concurrent.futures import ThreadPoolExecutor; from pathlib import Path; from threadstudio.core.platform_utils import configure_runtime_environment, run_subprocess_safe, warmup_ffmpeg_once; configure_runtime_environment(); warmup_ffmpeg_once(); Path('bin/_t').mkdir(exist_ok=True); fn = lambda i: run_subprocess_safe(['ffmpeg', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '0.2', f'bin/_t/t_{i}.wav'], text=True).returncode; res = list(ThreadPoolExecutor(max_workers=4).map(fn, range(8))); assert all(r == 0 for r in res), res; Remove_ok = True"
+          Remove-Item -Recurse -Force bin\_t -ErrorAction SilentlyContinue
+
       - name: Build ThreadsStudioPro.exe & Assemble Portable Package
         shell: pwsh
         run: |
@@ -58,8 +64,8 @@ jobs:
           setlocal
           set "APP_DIR=%~dp0"
           if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
-          powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $sc = $ws.CreateShortcut((Join-Path $desk 'Threads Studio Pro.lnk')); $sc.TargetPath = '%APP_DIR%\ThreadsStudioPro.exe'; $sc.WorkingDirectory = '%APP_DIR%'; $sc.IconLocation = '%APP_DIR%\ThreadsStudioPro.exe,0'; $sc.Save()"
-          echo Da tao bieu tuong Threads Studio Pro ngoai Man hinh Desktop!
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -Path '%APP_DIR%' -Recurse -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue; $ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $sc = $ws.CreateShortcut((Join-Path $desk 'Threads Studio Pro.lnk')); $sc.TargetPath = '%APP_DIR%\ThreadsStudioPro.exe'; $sc.WorkingDirectory = '%APP_DIR%'; $sc.IconLocation = '%APP_DIR%\ThreadsStudioPro.exe,0'; $sc.Save()"
+          echo Da mo khoa Windows SmartScreen va tao bieu tuong Threads Studio Pro ngoai Desktop!
           timeout /t 2 >nul
           start "" "%APP_DIR%\ThreadsStudioPro.exe"
           '@

@@ -12,7 +12,7 @@ import wave
 import numpy as np
 
 from ..core.models import LayoutConfig, MediaConfig, SegmentItem, VideoJob
-from ..core.platform_utils import subprocess_no_window_kwargs
+from ..core.platform_utils import run_subprocess_safe, with_win_retry
 
 CANVAS_W = 1080
 CANVAS_H = 1920
@@ -29,7 +29,7 @@ def nvenc_available() -> bool:
         "-c:v", "h264_nvenc", "-f", "null", "-",
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, timeout=8, **subprocess_no_window_kwargs())
+        res = run_subprocess_safe(cmd, capture_output=True, timeout=8)
         return res.returncode == 0
     except Exception:
         return False
@@ -43,7 +43,7 @@ def probe_duration(media_path: Path) -> float:
         str(media_path),
     ]
     try:
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10, **subprocess_no_window_kwargs())
+        res = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=10)
         info = json.loads(res.stdout)
         return float(info["format"]["duration"])
     except Exception:
@@ -244,7 +244,7 @@ def _build_multi_bg_reel(
         "-an", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "19",
         str(out_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=360, **subprocess_no_window_kwargs())
+    res = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=360)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg multi-bg stitch failed: {res.stderr[-350:]}")
     return out_mp4, used
@@ -259,9 +259,12 @@ def _build_narration_wav(segments: list[SegmentItem], out_wav: Path, total_dur: 
         p = Path(seg.audio_wav_path)
         if not p.exists():
             continue
-        with wave.open(str(p), "rb") as wf:
-            raw = wf.readframes(wf.getnframes())
-            ch = wf.getnchannels()
+
+        def _read_wav(wav_p: Path = p) -> tuple[bytes, int]:
+            with wave.open(str(wav_p), "rb") as wf:
+                return wf.readframes(wf.getnframes()), wf.getnchannels()
+
+        raw, ch = with_win_retry(_read_wav)
         arr = np.frombuffer(raw, dtype=np.int16)
         if ch == 2:
             arr = arr.reshape(-1, 2)
@@ -275,11 +278,16 @@ def _build_narration_wav(segments: list[SegmentItem], out_wav: Path, total_dur: 
             timeline_buf[start_idx:end_idx] += arr[:copy_len]
 
     clipped = np.clip(timeline_buf[: int(round(total_dur * sr))], -32768, 32767).astype(np.int16)
-    with wave.open(str(out_wav), "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(clipped.tobytes())
+    pcm_bytes = clipped.tobytes()
+
+    def _write_wav() -> None:
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(2)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm_bytes)
+
+    with_win_retry(_write_wav)
 
 
 def _mix_master_audio(
@@ -351,7 +359,7 @@ def _mix_master_audio(
             str(out_wav),
         ]
 
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=180, **subprocess_no_window_kwargs())
+    res = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=180)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg audio mix failed: {res.stderr[-350:]}")
     return chosen_bgm, chosen_sfx
@@ -425,7 +433,7 @@ def _build_sub_video_reel(
         "-c:v", "libx264", "-preset", "ultrafast", "-crf", "20",
         str(out_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=360, **subprocess_no_window_kwargs())
+    res = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=360)
     if res.returncode != 0:
         raise RuntimeError(f"FFmpeg sub-video stitch failed: {res.stderr[-350:]}")
     return out_mp4, [str(p) for p, _ in slices]
@@ -556,6 +564,6 @@ def _run_ffmpeg_compositor(
         "-t", f"{total_dur:.3f}",
         str(final_mp4),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=600, **subprocess_no_window_kwargs())
+    res = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=600)
     if res.returncode != 0 or not final_mp4.exists():
         raise RuntimeError(f"FFmpeg final render failed: {res.stderr[-450:]}")

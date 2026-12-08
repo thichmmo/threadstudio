@@ -9,10 +9,11 @@ from pathlib import Path
 import random
 import subprocess
 import urllib.request
+import uuid
 import wave
 
 from ..core.models import SegmentItem, VoiceAssignMode
-from ..core.platform_utils import subprocess_no_window_kwargs
+from ..core.platform_utils import run_subprocess_safe, warmup_ffmpeg_once, with_win_retry
 
 
 @dataclass(frozen=True)
@@ -125,38 +126,48 @@ class TTSRouter:
     ) -> float:
         """Synthesize one text snippet into a 44.1kHz stereo WAV and return duration in seconds."""
         out_wav.parent.mkdir(parents=True, exist_ok=True)
-        raw_tmp = out_wav.with_suffix(".raw_tts.mp3")
+        uid = uuid.uuid4().hex[:6]
+        raw_tmp = out_wav.with_name(f"{out_wav.stem}.{uid}.raw1.mp3")
+        raw_tmp_fallback: Path | None = None
         provider, _, raw_voice = voice_full_id.partition(":")
         if not raw_voice:
             provider, raw_voice = "edge", "vi-VN-HoaiMyNeural"
 
         clean_text = text.strip() or "..."
         used_native_speed = False
+        active_raw = raw_tmp
 
         try:
-            if provider == "capcut":
-                self._synth_capcut(clean_text, raw_voice, raw_tmp)
-            elif provider == "vieneu":
-                self._synth_vieneu(clean_text, raw_voice, raw_tmp)
-            else:
-                self._synth_edge(clean_text, raw_voice, raw_tmp, speed=speed)
-                used_native_speed = True
-        except Exception:
-            # Resilient fallback to verified live CapCut streaming voices so clock-skew or offline models never fail a batch
-            fallback_cc = (
-                "BV075_streaming"
-                if any(k in raw_voice for k in ("Nam", "Đăng", "Minh", "Adam", "male"))
-                else "BV421_vivn_streaming"
-            )
-            self._synth_capcut(clean_text, fallback_cc, raw_tmp)
-            used_native_speed = False
+            try:
+                if provider == "capcut":
+                    self._synth_capcut(clean_text, raw_voice, raw_tmp)
+                elif provider == "vieneu":
+                    self._synth_vieneu(clean_text, raw_voice, raw_tmp)
+                else:
+                    self._synth_edge(clean_text, raw_voice, raw_tmp, speed=speed)
+                    used_native_speed = True
+            except Exception:
+                # Write fallback to a separate temp filename so locked attempt-1 file never causes WinError 32
+                raw_tmp_fallback = out_wav.with_name(f"{out_wav.stem}.{uid}.raw2.mp3")
+                active_raw = raw_tmp_fallback
+                fallback_cc = (
+                    "BV075_streaming"
+                    if any(k in raw_voice for k in ("Nam", "Đăng", "Minh", "Adam", "male"))
+                    else "BV421_vivn_streaming"
+                )
+                self._synth_capcut(clean_text, fallback_cc, raw_tmp_fallback)
+                used_native_speed = False
 
-        effective_speed = 1.0 if used_native_speed else speed
-        _normalize_to_wav(raw_tmp, out_wav, speed=effective_speed)
-        try:
-            raw_tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+            effective_speed = 1.0 if used_native_speed else speed
+            _normalize_to_wav(active_raw, out_wav, speed=effective_speed)
+        finally:
+            for tmp_p in (raw_tmp, raw_tmp_fallback):
+                if tmp_p is not None:
+                    try:
+                        tmp_p.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
         return wav_duration_sec(out_wav)
 
     def synthesize_segments_parallel(
@@ -172,6 +183,9 @@ class TTSRouter:
         enabled = [s for s in segments if s.enabled and (s.spoken_text.strip() or s.raw_text.strip())]
         if not enabled:
             raise RuntimeError("Không có đoạn nội dung nào được bật để tạo giọng đọc.")
+
+        # Pre-warm FFmpeg once sequentially so Windows Defender completes binary scan before parallel threads
+        warmup_ffmpeg_once()
 
         with ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
             futs = {}
@@ -206,7 +220,7 @@ class TTSRouter:
         device_arg = self.capcut_device_json if self.capcut_device_json and Path(self.capcut_device_json).exists() else None
         client = CapCutClient(device=device_arg, timeout=45)
         result = client.generate_speech(text, voice=voice_type, timeout=120)
-        client.download_tts_audio(result, str(dest))
+        with_win_retry(lambda: client.download_tts_audio(result, str(dest)))
         if not dest.exists() or dest.stat().st_size < 100:
             raise RuntimeError(f"CapCut TTS returned empty artifact for {voice_type}")
 
@@ -240,7 +254,8 @@ class TTSRouter:
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=60) as resp:
-                dest.write_bytes(resp.read())
+                raw_bytes = resp.read()
+            with_win_retry(lambda: dest.write_bytes(raw_bytes))
             return
 
         # Option B: On-device Python SDK (pnnbao97/VieNeu-TTS)
@@ -257,7 +272,7 @@ class TTSRouter:
             )
         else:
             audio = self._vieneu_sdk.infer(text=text, voice=preset_name)
-        self._vieneu_sdk.save(audio, str(dest))
+        with_win_retry(lambda: self._vieneu_sdk.save(audio, str(dest)))
 
 
 def _normalize_to_wav(src: Path, dst_wav: Path, *, speed: float = 1.0) -> None:
@@ -266,7 +281,6 @@ def _normalize_to_wav(src: Path, dst_wav: Path, *, speed: float = 1.0) -> None:
     clamped = max(0.5, min(2.0, float(speed)))
     if abs(clamped - 1.0) > 0.02:
         filters.append(f"atempo={clamped:.3f}")
-    # Trim dead trailing silence while keeping natural cadence, normalize loudness
     filters.append("dynaudnorm=f=150:g=15")
     af = ",".join(filters)
 
@@ -279,13 +293,16 @@ def _normalize_to_wav(src: Path, dst_wav: Path, *, speed: float = 1.0) -> None:
         "-c:a", "pcm_s16le",
         str(dst_wav),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, **subprocess_no_window_kwargs())
+    res = run_subprocess_safe(cmd, capture_output=True, text=True, timeout=60)
     if res.returncode != 0 or not dst_wav.exists():
-        raise RuntimeError(f"FFmpeg audio normalize failed: {res.stderr[-300:]}")
+        raise RuntimeError(f"FFmpeg audio normalize failed: {(res.stderr or '')[-300:]}")
 
 
 def wav_duration_sec(wav_path: Path) -> float:
-    with wave.open(str(wav_path), "rb") as wf:
-        frames = wf.getnframes()
-        rate = wf.getframerate()
-        return frames / float(rate) if rate else 0.0
+    def _read() -> float:
+        with wave.open(str(wav_path), "rb") as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+            return frames / float(rate) if rate else 0.0
+
+    return with_win_retry(_read)
