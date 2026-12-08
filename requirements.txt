@@ -1,5 +1,5 @@
 fluent-blue[pyqt6]>=0.2.0
-capcut-tts-api @ git+https://github.com/K07VN/capcut-tts-api.git
+capcut-tts-api @ https://github.com/K07VN/capcut-tts-api/archive/refs/heads/main.zip
 edge-tts>=6.1.0
 playwright>=1.40.0
 Pillow>=10.0.0

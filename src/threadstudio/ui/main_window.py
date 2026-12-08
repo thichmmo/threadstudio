@@ -275,11 +275,20 @@ class ThreadsStudioWindow(FluentWindow):
         self._cmt_count_spin = NumberInput(
             value=self.settings.max_comments,
             minimum=1,
-            maximum=25,
+            maximum=40,
             step=1,
             decimals=0,
         )
         opts_row.add(FormField("Số bình luận", self._cmt_count_spin), 1)
+
+        self._target_dur_spin = NumberInput(
+            value=self.settings.target_duration_sec,
+            minimum=0,
+            maximum=180,
+            step=5,
+            decimals=0,
+        )
+        opts_row.add(FormField("Mục tiêu giây (0=tắt)", self._target_dur_spin), 1)
 
         self._speed_quick_spin = NumberInput(
             value=self.settings.voice_speed,
@@ -290,6 +299,25 @@ class ThreadsStudioWindow(FluentWindow):
         )
         opts_row.add(FormField("Tốc độ đọc", self._speed_quick_spin), 1)
         ingest_panel.add(opts_row)
+
+        pr_row = Stack(direction="horizontal", spacing=3, align="center")
+        self._chk_mesale_banner = Checkbox(
+            "Gắn Banner Mê Sale (Safe-Zone)",
+            checked=self.settings.layout.mesale_banner_enabled,
+        )
+        self._chk_mesale_cta = Checkbox(
+            "Tự chèn câu kết CTA Mê Sale",
+            checked=self.settings.layout.mesale_cta_outro_enabled,
+        )
+        self._chk_safezone_guide = Checkbox(
+            "Hiện khung đo vùng che TikTok",
+            checked=self.settings.layout.show_tiktok_safezone,
+        )
+        pr_row.add(self._chk_mesale_banner)
+        pr_row.add(self._chk_mesale_cta)
+        pr_row.add(self._chk_safezone_guide)
+        pr_row.add_stretch(1)
+        ingest_panel.add(pr_row)
 
         flags_cta_row = Stack(direction="horizontal", spacing=3, align="center")
         self._chk_hide_name = Checkbox("Che tên tài khoản", checked=self.settings.layout.hide_username)
@@ -584,7 +612,13 @@ class ThreadsStudioWindow(FluentWindow):
 
         self._picker_bg = FilePicker(mode="directory", button_text="Chọn thư mục")
         self._picker_bg.set_paths([self.settings.media.bg_video_dir])
-        folders_panel.add(FormField("Thư mục Video Nền 9:16 (Ví dụ: nền lưới 3D ô vuông)", self._picker_bg))
+        folders_panel.add(FormField("Thư mục Video Nền 9:16 (Ví dụ: nền lưới 3D, sóng hạt, mưa đêm)", self._picker_bg))
+
+        self._chk_multi_bg = Checkbox(
+            "Tự động đổi nhiều Video Nền liên tục trong 1 bài (chống nhàm chán)",
+            checked=self.settings.media.multi_bg_switch,
+        )
+        folders_panel.add(self._chk_multi_bg)
 
         self._chk_sub_video = Checkbox(
             "Bật Video Phụ (Meme / Anime / Gameplay tắt tiếng gốc)",
@@ -595,6 +629,17 @@ class ThreadsStudioWindow(FluentWindow):
         self._picker_sub = FilePicker(mode="directory", button_text="Chọn thư mục")
         self._picker_sub.set_paths([self.settings.media.sub_video_dir])
         folders_panel.add(FormField("Thư mục Video Phụ (Tự cắt ghép ngẫu nhiên)", self._picker_sub))
+
+        cut_pace_row = Stack(direction="horizontal", spacing=3)
+        self._spin_fast_cut = NumberInput(
+            value=self.settings.media.fast_sub_cut_sec, minimum=1.5, maximum=12.0, step=0.5, decimals=1
+        )
+        self._spin_bg_cut = NumberInput(
+            value=self.settings.media.bg_switch_sec, minimum=2.0, maximum=16.0, step=0.5, decimals=1
+        )
+        cut_pace_row.add(FormField("Nhịp đổi cảnh Video Phụ (giây/cảnh)", self._spin_fast_cut), 1)
+        cut_pace_row.add(FormField("Nhịp đổi Video Nền 9:16 (giây)", self._spin_bg_cut), 1)
+        folders_panel.add(cut_pace_row)
 
         folders_panel.add(Divider())
 
@@ -808,6 +853,56 @@ class ThreadsStudioWindow(FluentWindow):
         s_col.addWidget(s_row2)
         self._geom_tabs.add_tab(sub_tab, "Video phụ")
 
+        # Geometry Tab C: PR Mê Sale Safe-Zone Banner (Kiểu Fix 1, 2-line clean)
+        ban_tab = QWidget()
+        b_col = QVBoxLayout(ban_tab)
+        b_col.setContentsMargins(4, 6, 4, 4)
+        b_col.setSpacing(ThemeManager.spacing(2))
+
+        b_row1 = Stack(direction="horizontal", spacing=2)
+        self._spin_ban_x = NumberInput(
+            value=self.settings.layout.mesale_banner_x_pct, minimum=5, maximum=95, step=1, decimals=1
+        )
+        self._spin_ban_y = NumberInput(
+            value=self.settings.layout.mesale_banner_y_pct, minimum=5, maximum=95, step=1, decimals=1
+        )
+        self._spin_ban_w = NumberInput(
+            value=self.settings.layout.mesale_banner_w_pct, minimum=55, maximum=94, step=2, decimals=1
+        )
+        self._spin_ban_delay = NumberInput(
+            value=self.settings.layout.mesale_banner_delay_sec, minimum=0.0, maximum=10.0, step=0.5, decimals=1
+        )
+        b_row1.add(FormField("X %", self._spin_ban_x), 1)
+        b_row1.add(FormField("Y %", self._spin_ban_y), 1)
+        b_row1.add(FormField("Rộng %", self._spin_ban_w), 1)
+        b_row1.add(FormField("Trễ (s)", self._spin_ban_delay), 1)
+        b_col.addWidget(b_row1)
+
+        b_row2 = Stack(direction="horizontal", spacing=2, align="center")
+        self._sel_ban_theme = Select(
+            options=[("Nền Tối Sang Trọng", "dark"), ("Nền Trắng Sáng", "light")],
+            value=self.settings.layout.mesale_banner_theme,
+        )
+        self._chk_ban_shimmer = Checkbox("Vệt sáng lướt", checked=self.settings.layout.mesale_banner_shimmer)
+        b_row2.add(FormField("Màu banner", self._sel_ban_theme), 2)
+        b_row2.add(self._chk_ban_shimmer)
+        b_col.addWidget(b_row2)
+
+        self._inp_ban_title = Input(
+            text=self.settings.layout.mesale_banner_title,
+            placeholder="Mê Sale: Săn Deal & Hoàn Lúa",
+            clearable=True,
+        )
+        b_col.addWidget(FormField("Tiêu đề Dòng 1", self._inp_ban_title))
+
+        self._inp_ban_sub = Input(
+            text=self.settings.layout.mesale_banner_subtitle,
+            placeholder="Dán link 3 giây trước khi đặt",
+            clearable=True,
+        )
+        b_col.addWidget(FormField("Phụ đề Dòng 2 (cạnh ★★★★★ 4.9)", self._inp_ban_sub))
+        self._geom_tabs.add_tab(ban_tab, "PR Mê Sale")
+
         stage_panel.add(self._geom_tabs)
 
         btn_snap.clicked.connect(self._export_stage_snapshot)
@@ -876,10 +971,19 @@ class ThreadsStudioWindow(FluentWindow):
         # Layout & Canvas live sync
         self._canvas.layout_edited.connect(self._sync_layout_spinners_from_cfg)
         self._canvas.layer_selected.connect(
-            lambda layer: self._geom_tabs.setCurrentIndex(0 if layer == "card" else 1)
+            lambda layer: self._geom_tabs.setCurrentIndex(
+                {"card": 0, "sub": 1, "banner": 2}.get(layer, 0)
+            )
         )
-        self._chk_hide_name.toggled.connect(self._on_layout_controls_changed)
-        self._chk_sub_video.toggled.connect(self._on_layout_controls_changed)
+        for chk in (
+            self._chk_hide_name,
+            self._chk_sub_video,
+            self._chk_mesale_banner,
+            self._chk_mesale_cta,
+            self._chk_safezone_guide,
+            self._chk_ban_shimmer,
+        ):
+            chk.toggled.connect(self._on_layout_controls_changed)
         for sp in (
             self._spin_card_x,
             self._spin_card_y,
@@ -890,10 +994,17 @@ class ThreadsStudioWindow(FluentWindow):
             self._spin_sub_w,
             self._spin_sub_h,
             self._spin_sub_rad,
+            self._spin_ban_x,
+            self._spin_ban_y,
+            self._spin_ban_w,
+            self._spin_ban_delay,
         ):
             sp.value_changed.connect(self._on_layout_controls_changed)
         self._sel_card_theme.value_changed.connect(self._on_layout_controls_changed)
         self._sel_sub_fit.value_changed.connect(self._on_layout_controls_changed)
+        self._sel_ban_theme.value_changed.connect(self._on_layout_controls_changed)
+        self._inp_ban_title.textChanged.connect(self._on_layout_controls_changed)
+        self._inp_ban_sub.textChanged.connect(self._on_layout_controls_changed)
 
         # Audio sliders <-> spinners sync
         self._slider_bgm.valueChanged.connect(lambda v: self._spin_bgm.set_value(float(v)))
@@ -938,6 +1049,7 @@ class ThreadsStudioWindow(FluentWindow):
     def _collect_live_settings(self) -> None:
         self.settings.comment_mode = str(self._cmt_mode_select.value() or CommentMode.TOP_LIKES_WITH_AUTHOR.value)
         self.settings.max_comments = int(self._cmt_count_spin.value())
+        self.settings.target_duration_sec = int(self._target_dur_spin.value())
         self.settings.voice_speed = float(self._speed_quick_spin.value())
         self.settings.require_review_default = self._chk_require_review.isChecked()
         self.settings.voice_assign_mode = str(self._voice_assign_select.value() or VoiceAssignMode.RANDOM.value)
@@ -949,6 +1061,9 @@ class ThreadsStudioWindow(FluentWindow):
         self.settings.media.sub_video_dir = self._picker_sub.path()
         self.settings.media.bgm_dir = self._picker_bgm.path()
         self.settings.media.sfx_dir = self._picker_sfx.path()
+        self.settings.media.multi_bg_switch = self._chk_multi_bg.isChecked()
+        self.settings.media.bg_switch_sec = float(self._spin_bg_cut.value())
+        self.settings.media.fast_sub_cut_sec = float(self._spin_fast_cut.value())
         self.settings.media.bgm_enabled = self._chk_bgm.isChecked()
         self.settings.media.bgm_volume_pct = int(self._spin_bgm.value())
         self.settings.media.sfx_enabled = self._chk_sfx.isChecked()
@@ -980,7 +1095,7 @@ class ThreadsStudioWindow(FluentWindow):
         self._input_mode_seg.set_value("manual")
         self._batch_input_area.set_text(sample_video1_script())
         self._sidebar.set_current("queue")
-        Toast.show("Đã nạp kịch bản mẫu từ Video 1 — bấm Tạo Video Đa Luồng để chạy!", parent=self, variant="info")
+        Toast.show("Đã nạp kịch bản mẫu chuẩn ~1 phút — bấm Tạo Video Đa Luồng để chạy!", parent=self, variant="info")
 
     def _paste_links_from_clipboard(self) -> None:
         cb = QApplication.clipboard().text().strip()
@@ -1027,6 +1142,7 @@ class ThreadsStudioWindow(FluentWindow):
             require_review=self.settings.require_review_default,
             comment_mode=self.settings.comment_mode,
             max_comments=self.settings.max_comments,
+            target_duration_sec=self.settings.target_duration_sec,
             voice_speed=self.settings.voice_speed,
             voice_assign_mode=self.settings.voice_assign_mode,
             selected_voices=list(self.settings.selected_voices),
@@ -1172,8 +1288,15 @@ class ThreadsStudioWindow(FluentWindow):
         rows = []
         for idx, seg in enumerate(job.segments):
             mark = "✓" if seg.enabled else "✕"
-            idx_lbl = f"{mark} Gốc" if seg.is_root_post else f"{mark} #{idx}"
-            meta = f"@{seg.username}" if seg.is_root_post else f"♥ {seg.likes}"
+            if seg.seg_id == "cta_mesale":
+                idx_lbl = f"{mark} CTA"
+                meta = "PR Mê Sale"
+            elif seg.is_root_post:
+                idx_lbl = f"{mark} Gốc"
+                meta = f"@{seg.username}"
+            else:
+                idx_lbl = f"{mark} #{idx}"
+                meta = f"♥ {seg.likes}"
             rows.append(
                 {
                     "row_idx": idx,
@@ -1339,6 +1462,20 @@ class ThreadsStudioWindow(FluentWindow):
             self._spin_sub_h.set_value(cfg.sub_h_pct)
             self._spin_sub_rad.set_value(cfg.sub_radius_px)
             self._sel_sub_fit.set_value(cfg.sub_fit)
+
+            self._chk_mesale_banner.setChecked(cfg.mesale_banner_enabled)
+            self._chk_mesale_cta.setChecked(cfg.mesale_cta_outro_enabled)
+            self._chk_safezone_guide.setChecked(cfg.show_tiktok_safezone)
+            self._spin_ban_x.set_value(cfg.mesale_banner_x_pct)
+            self._spin_ban_y.set_value(cfg.mesale_banner_y_pct)
+            self._spin_ban_w.set_value(cfg.mesale_banner_w_pct)
+            self._spin_ban_delay.set_value(cfg.mesale_banner_delay_sec)
+            self._sel_ban_theme.set_value(cfg.mesale_banner_theme)
+            self._chk_ban_shimmer.setChecked(cfg.mesale_banner_shimmer)
+            if self._inp_ban_title.text() != cfg.mesale_banner_title:
+                self._inp_ban_title.setText(cfg.mesale_banner_title)
+            if self._inp_ban_sub.text() != cfg.mesale_banner_subtitle:
+                self._inp_ban_sub.setText(cfg.mesale_banner_subtitle)
         finally:
             self._syncing_layout_controls = False
 
@@ -1361,6 +1498,18 @@ class ThreadsStudioWindow(FluentWindow):
         cfg.sub_radius_px = int(self._spin_sub_rad.value())
         cfg.sub_fit = str(self._sel_sub_fit.value() or "cover")
 
+        cfg.mesale_banner_enabled = self._chk_mesale_banner.isChecked()
+        cfg.mesale_cta_outro_enabled = self._chk_mesale_cta.isChecked()
+        cfg.show_tiktok_safezone = self._chk_safezone_guide.isChecked()
+        cfg.mesale_banner_x_pct = float(self._spin_ban_x.value())
+        cfg.mesale_banner_y_pct = float(self._spin_ban_y.value())
+        cfg.mesale_banner_w_pct = float(self._spin_ban_w.value())
+        cfg.mesale_banner_delay_sec = float(self._spin_ban_delay.value())
+        cfg.mesale_banner_theme = str(self._sel_ban_theme.value() or "dark")
+        cfg.mesale_banner_shimmer = self._chk_ban_shimmer.isChecked()
+        cfg.mesale_banner_title = self._inp_ban_title.text()
+        cfg.mesale_banner_subtitle = self._inp_ban_sub.text()
+
         self._canvas.refresh_card()
 
     def _reset_layout_defaults(self) -> None:
@@ -1380,6 +1529,7 @@ class ThreadsStudioWindow(FluentWindow):
         p = self.settings.presets[int(idx)]
         self._cmt_mode_select.set_value(p.comment_mode)
         self._cmt_count_spin.set_value(p.max_comments)
+        self._target_dur_spin.set_value(p.target_duration_sec)
         self._speed_quick_spin.set_value(p.voice_speed)
         self._voice_assign_select.set_value(p.voice_assign_mode)
         valid_v = [v for v in p.selected_voices if v in self._voice_label_by_id]
@@ -1391,6 +1541,9 @@ class ThreadsStudioWindow(FluentWindow):
         self._picker_sub.set_paths([p.media.sub_video_dir])
         self._picker_bgm.set_paths([p.media.bgm_dir])
         self._picker_sfx.set_paths([p.media.sfx_dir])
+        self._chk_multi_bg.setChecked(p.media.multi_bg_switch)
+        self._spin_bg_cut.set_value(p.media.bg_switch_sec)
+        self._spin_fast_cut.set_value(p.media.fast_sub_cut_sec)
         self._chk_bgm.setChecked(p.media.bgm_enabled)
         self._spin_bgm.set_value(p.media.bgm_volume_pct)
         self._chk_sfx.setChecked(p.media.sfx_enabled)
@@ -1411,6 +1564,7 @@ class ThreadsStudioWindow(FluentWindow):
             name=name,
             comment_mode=self.settings.comment_mode,
             max_comments=self.settings.max_comments,
+            target_duration_sec=self.settings.target_duration_sec,
             voice_speed=self.settings.voice_speed,
             voice_assign_mode=self.settings.voice_assign_mode,
             selected_voices=list(self.settings.selected_voices),

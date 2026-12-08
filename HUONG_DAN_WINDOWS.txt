@@ -1,0 +1,23 @@
+======================================================================
+   THREADS STUDIO PRO (BAN WINDOWS 10 / WINDOWS 11) - HUONG DAN NHANH
+======================================================================
+
+CACH 1: CAI DAT VA CHAY TRUC TIEP (CHI 1 CU NHAP DUP)
+-----------------------------------------------------
+1. Giai nen thu muc nay ra o D:\ hoac Desktop tren may Windows.
+2. Nhap dup vao file:  1_Cai_Dat_Windows.bat
+   - Tool se tu dong kiem tra / cai Python 3.11, tu dong tai FFmpeg
+     portable vao thu muc bin\ (khong can cai tay, khong can sua PATH),
+     cai du 29 giong doc AI + kho 38 video nen/meme va TU DONG TAO
+     BIEU TUONG "Threads Studio Pro" RA NGOAI MAN HINH DESKTOP!
+3. Tu lan sau: Chi can nhap dup bieu tuong "Threads Studio Pro" ngoai
+   Man hinh chinh (Desktop) hoac file Chay_Threads_Studio.bat la mo
+   phan mem (khong hien cua so den CMD).
+
+CACH 2: XUAT HAN RA FILE .EXE DOC LAP (MANG SANG MAY KHAC KHONG CAN PYTHON)
+---------------------------------------------------------------------------
+- Nhap dup vao file:  2_Dong_Goi_EXE_Windows.bat
+- Sau khi dong goi xong, thu muc dist\ThreadsStudioPro\ se chua file
+  ThreadsStudioPro.exe (co san icon Me Sale + FFmpeg + kho video mau)
+  va file nen dist\ThreadsStudioPro-Windows-Portable.zip de gui cho
+  bat ky may Windows nao khac chay ngay!

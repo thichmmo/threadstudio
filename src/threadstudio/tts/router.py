@@ -12,6 +12,7 @@ import urllib.request
 import wave
 
 from ..core.models import SegmentItem, VoiceAssignMode
+from ..core.platform_utils import subprocess_no_window_kwargs
 
 
 @dataclass(frozen=True)
@@ -186,12 +187,12 @@ class TTSRouter:
                 seg.audio_wav_path = str(wav_path)
                 seg.duration_sec = round(max(0.4, dur), 3)
 
-        # Build timeline timestamps with a natural 0.18s breather pause between comments
-        pause_sec = 0.18
+        # Build timeline timestamps with a natural 0.30s breather pause between comments
+        pause_sec = 0.30
         cursor = 0.0
         for i, seg in enumerate(enabled):
             seg.start_sec = round(cursor, 3)
-            extra = pause_sec if i < len(enabled) - 1 else 0.25
+            extra = pause_sec if i < len(enabled) - 1 else 0.35
             seg.end_sec = round(cursor + seg.duration_sec + extra, 3)
             cursor = seg.end_sec
 
@@ -278,7 +279,7 @@ def _normalize_to_wav(src: Path, dst_wav: Path, *, speed: float = 1.0) -> None:
         "-c:a", "pcm_s16le",
         str(dst_wav),
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=60, **subprocess_no_window_kwargs())
     if res.returncode != 0 or not dst_wav.exists():
         raise RuntimeError(f"FFmpeg audio normalize failed: {res.stderr[-300:]}")
 

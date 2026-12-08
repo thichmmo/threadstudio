@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import html
 from pathlib import Path
+import sys
 
 from fluent_blue.compatibility.qt import (
     QBrush,
@@ -26,6 +27,13 @@ from fluent_blue.compatibility.qt import (
 )
 
 from ..core.models import LayoutConfig, SegmentItem
+
+_CARD_FONT_FAMILY = "Helvetica Neue" if sys.platform == "darwin" else "Segoe UI"
+_CARD_FONT_FAMILIES = (
+    ["Helvetica Neue", "Apple Color Emoji", "Arial"]
+    if sys.platform == "darwin"
+    else ["Segoe UI", "Segoe UI Emoji", "Arial"]
+)
 
 
 def format_metric(n: int) -> str:
@@ -118,7 +126,7 @@ def render_threads_card_qimage(seg: SegmentItem, layout: LayoutConfig, *, base_w
         pill_path.addRoundedRect(QRectF(uname_x, av_y + 17, pill_w, 24), 12, 12)
         painter.fillPath(pill_path, pill_col)
     else:
-        u_font = QFont("Segoe UI", 1)
+        u_font = QFont(_CARD_FONT_FAMILY, 1)
         u_font.setPixelSize(26)
         u_font.setWeight(QFont.Weight.DemiBold)
         painter.setFont(u_font)
@@ -177,8 +185,8 @@ def render_cards_for_job(segments: list[SegmentItem], layout: LayoutConfig, card
 def _build_body_doc(text: str, width: int, fg_col: QColor) -> QTextDocument:
     doc = QTextDocument()
     doc.setDocumentMargin(0)
-    font = QFont("Segoe UI")
-    font.setFamilies(["Segoe UI", "Segoe UI Emoji", "Arial"])
+    font = QFont(_CARD_FONT_FAMILY)
+    font.setFamilies(_CARD_FONT_FAMILIES)
     font.setPixelSize(31)
     font.setWeight(QFont.Weight.Normal)
     doc.setDefaultFont(font)
@@ -217,7 +225,7 @@ def _draw_avatar(painter: QPainter, seg: SegmentItem, x: float, y: float, size: 
         grad.setColorAt(1.0, c2)
         painter.fillRect(QRectF(x, y, size, size), QBrush(grad))
 
-        f = QFont("Segoe UI")
+        f = QFont(_CARD_FONT_FAMILY)
         f.setPixelSize(int(size * 0.44))
         f.setWeight(QFont.Weight.Bold)
         painter.setFont(f)
@@ -229,7 +237,7 @@ def _draw_avatar(painter: QPainter, seg: SegmentItem, x: float, y: float, size: 
 
 def _draw_threads_brand(painter: QPainter, right_x: float, center_y: float, color: QColor) -> None:
     """Draw the crisp `@ threads` wordmark + spiral glyph in the top-right corner."""
-    w_font = QFont("Segoe UI")
+    w_font = QFont(_CARD_FONT_FAMILY)
     w_font.setPixelSize(33)
     w_font.setWeight(QFont.Weight.Bold)
     w_font.setItalic(True)
@@ -259,7 +267,7 @@ def _draw_threads_brand(painter: QPainter, right_x: float, center_y: float, colo
 
 def _draw_action_bar(painter: QPainter, start_x: float, cy: float, seg: SegmentItem, color: QColor) -> None:
     pen = QPen(color, 2.3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
-    num_font = QFont("Segoe UI")
+    num_font = QFont(_CARD_FONT_FAMILY)
     num_font.setPixelSize(23)
     num_font.setWeight(QFont.Weight.Normal)
 

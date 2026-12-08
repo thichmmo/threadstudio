@@ -30,6 +30,7 @@ from fluent_blue.components.base import ThemedMixin
 
 from ...core.models import LayoutConfig, SegmentItem
 from ...render.card_renderer import render_threads_card_qimage
+from ...render.mesale_renderer import render_mesale_banner_qimage
 
 Signal = getattr(QtCore, "pyqtSignal", None) or getattr(QtCore, "Signal")
 
@@ -38,7 +39,7 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
     """Live 9:16 WYSIWYG preview stage with mouse drag & wheel scale."""
 
     layout_edited = Signal()
-    layer_selected = Signal(str)  # "card" | "sub"
+    layer_selected = Signal(str)  # "card" | "sub" | "banner"
 
     def __init__(self, layout_cfg: LayoutConfig, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -56,6 +57,7 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
             reposts=866,
         )
         self._card_cache: QImage | None = None
+        self._banner_cache: QImage | None = None
         self._selected_layer: str = "card"
         self._dragging_layer: str | None = None
         self._drag_offset = QPointF(0.0, 0.0)
@@ -95,6 +97,14 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
 
     def _rebuild_card_image(self) -> None:
         self._card_cache = render_threads_card_qimage(self._segment, self._layout_cfg, base_width=920)
+        if self._layout_cfg.mesale_banner_enabled:
+            self._banner_cache = render_mesale_banner_qimage(
+                self._layout_cfg,
+                shimmer_phase=0.46 if self._layout_cfg.mesale_banner_shimmer else -1.0,
+                with_shadow=True,
+            )
+        else:
+            self._banner_cache = None
 
     def _stage_rect(self) -> QRectF:
         pad = float(ThemeManager.spacing(2))
@@ -126,6 +136,15 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
         draw_h = stage.height() * (self._layout_cfg.sub_h_pct / 100.0)
         cx = stage.left() + stage.width() * (self._layout_cfg.sub_x_pct / 100.0)
         cy = stage.top() + stage.height() * (self._layout_cfg.sub_y_pct / 100.0)
+        return QRectF(cx - draw_w * 0.5, cy - draw_h * 0.5, draw_w, draw_h)
+
+    def _banner_rect_in_stage(self, stage: QRectF) -> QRectF:
+        if not self._layout_cfg.mesale_banner_enabled or self._banner_cache is None or self._banner_cache.width() == 0:
+            return QRectF()
+        draw_w = stage.width() * (self._banner_cache.width() / 1080.0)
+        draw_h = stage.height() * (self._banner_cache.height() / 1920.0)
+        cx = stage.left() + stage.width() * (self._layout_cfg.mesale_banner_x_pct / 100.0)
+        cy = stage.top() + stage.height() * (self._layout_cfg.mesale_banner_y_pct / 100.0)
         return QRectF(cx - draw_w * 0.5, cy - draw_h * 0.5, draw_w, draw_h)
 
     # ---- Painting ----
@@ -167,19 +186,22 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
             grad.setColorAt(0.0, QColor("#172554"))
             grad.setColorAt(1.0, QColor("#1E1B4B"))
             painter.fillPath(sub_path, QBrush(grad))
+            painter.setPen(QPen(QColor(148, 163, 184, 70), 1.0))
+            painter.drawPath(sub_path)
 
             painter.setFont(ThemeManager.font("caption"))
             painter.setPen(QColor("#E2E8F0"))
             painter.drawText(
                 sub_r.adjusted(8, 4, -8, -4),
                 int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
-                "VIDEO PHỤ (MEME / ANIME)\nKéo thả · Lăn chuột đổi cỡ",
+                "VIDEO PHỤ BO GÓC (ĐỔI CẢNH LIÊN TỤC)\nKéo thả · Lăn chuột đổi cỡ",
             )
+
+        dpr = max(1.0, self.devicePixelRatioF())
 
         # 3. Rendered Threads Card (smooth-scaled to exact physical target pixels for crisp text)
         if self._card_cache is not None:
             card_r = self._card_rect_in_stage(stage)
-            dpr = max(1.0, self.devicePixelRatioF())
             tw = max(1, int(round(card_r.width() * dpr)))
             th = max(1, int(round(card_r.height() * dpr)))
             sharp = self._card_cache.scaled(
@@ -190,7 +212,24 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
             )
             painter.drawImage(card_r, sharp)
 
-        # 4. Interactive selection handles
+        # 4. Safe-Zone Mê Sale Bottom CTA Banner (Kiểu Fix 1, 2-line clean)
+        if self._layout_cfg.mesale_banner_enabled and self._banner_cache is not None:
+            ban_r = self._banner_rect_in_stage(stage)
+            bw = max(1, int(round(ban_r.width() * dpr)))
+            bh = max(1, int(round(ban_r.height() * dpr)))
+            sharp_ban = self._banner_cache.scaled(
+                bw,
+                bh,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            painter.drawImage(ban_r, sharp_ban)
+
+        # 5. Optional TikTok UI Danger/Safe-Zone Guide Overlay
+        if self._layout_cfg.show_tiktok_safezone:
+            self._draw_tiktok_safezone(painter, stage)
+
+        # 6. Interactive selection handles
         if draw_handles:
             accent = ThemeManager.qcolor("primary")
             pen = QPen(accent, 1.8, Qt.PenStyle.DashLine)
@@ -200,6 +239,8 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
                 painter.drawRect(self._card_rect_in_stage(stage))
             elif self._selected_layer == "sub" and self._layout_cfg.sub_enabled:
                 painter.drawRect(self._sub_rect_in_stage(stage))
+            elif self._selected_layer == "banner" and self._layout_cfg.mesale_banner_enabled:
+                painter.drawRect(self._banner_rect_in_stage(stage))
 
         painter.restore()
 
@@ -207,6 +248,39 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
         painter.setPen(QPen(ThemeManager.qcolor("border"), 1.2))
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawPath(clip)
+
+    def _draw_tiktok_safezone(self, painter: QPainter, stage: QRectF) -> None:
+        """Visualize TikTok UI danger regions (top feed tabs, right buttons, bottom @user/caption)."""
+        sw, sh = stage.width(), stage.height()
+        sx, sy = stage.left(), stage.top()
+        danger_fill = QColor(239, 68, 68, 56)
+        danger_pen = QPen(QColor(248, 113, 113, 190), 1.2, Qt.PenStyle.DashLine)
+
+        top_r = QRectF(sx, sy, sw, sh * (190.0 / 1920.0))
+        right_r = QRectF(
+            sx + sw * (960.0 / 1080.0),
+            sy + sh * (880.0 / 1920.0),
+            sw * (120.0 / 1080.0),
+            sh * ((1465.0 - 880.0) / 1920.0),
+        )
+        bot_r = QRectF(sx, sy + sh * (1465.0 / 1920.0), sw, sh * ((1920.0 - 1465.0) / 1920.0))
+
+        painter.save()
+        for r_zone in (top_r, right_r, bot_r):
+            painter.fillRect(r_zone, danger_fill)
+            painter.setPen(danger_pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawRect(r_zone)
+
+        painter.setFont(ThemeManager.font("caption"))
+        painter.setPen(QColor("#FECACA"))
+        painter.drawText(top_r, int(Qt.AlignmentFlag.AlignCenter), "VÙNG CHE THANH ĐẦU TIKTOK")
+        painter.drawText(
+            bot_r.adjusted(6, 4, -6, -4),
+            int(Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap),
+            "VÙNG CHE CHỮ TIKTOK\n(@username · caption · thanh nhạc)",
+        )
+        painter.restore()
 
     def _draw_perspective_grid(self, painter: QPainter, stage: QRectF) -> None:
         """Fast vector rendition of Video 1's 3D black-and-white grid tunnel."""
@@ -248,10 +322,17 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
             return
         pos = event.position()
         stage = self._stage_rect()
+        ban_r = self._banner_rect_in_stage(stage)
         card_r = self._card_rect_in_stage(stage)
         sub_r = self._sub_rect_in_stage(stage) if self._layout_cfg.sub_enabled else QRectF()
 
-        if card_r.contains(pos):
+        if self._layout_cfg.mesale_banner_enabled and ban_r.contains(pos):
+            self._selected_layer = "banner"
+            self._dragging_layer = "banner"
+            self._drag_offset = pos - ban_r.center()
+            self.layer_selected.emit("banner")
+            self.update()
+        elif card_r.contains(pos):
             self._selected_layer = "card"
             self._dragging_layer = "card"
             self._drag_offset = pos - card_r.center()
@@ -277,13 +358,21 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
             elif self._dragging_layer == "sub":
                 self._layout_cfg.sub_x_pct = round(nx, 1)
                 self._layout_cfg.sub_y_pct = round(ny, 1)
+            elif self._dragging_layer == "banner":
+                self._layout_cfg.mesale_banner_x_pct = round(nx, 1)
+                self._layout_cfg.mesale_banner_y_pct = round(ny, 1)
             self.layout_edited.emit()
             self.update()
             return
 
+        ban_r = self._banner_rect_in_stage(stage)
         card_r = self._card_rect_in_stage(stage)
         sub_r = self._sub_rect_in_stage(stage) if self._layout_cfg.sub_enabled else QRectF()
-        if card_r.contains(pos) or (self._layout_cfg.sub_enabled and sub_r.contains(pos)):
+        if (
+            (self._layout_cfg.mesale_banner_enabled and ban_r.contains(pos))
+            or card_r.contains(pos)
+            or (self._layout_cfg.sub_enabled and sub_r.contains(pos))
+        ):
             self.setCursor(Qt.CursorShape.SizeAllCursor)
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -298,7 +387,14 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
         step = 3.0 if delta > 0 else -3.0
         pos = event.position()
         stage = self._stage_rect()
-        if self._layout_cfg.sub_enabled and self._sub_rect_in_stage(stage).contains(pos):
+        if self._layout_cfg.mesale_banner_enabled and self._banner_rect_in_stage(stage).contains(pos):
+            self._selected_layer = "banner"
+            self._layout_cfg.mesale_banner_w_pct = round(
+                max(55.0, min(94.0, self._layout_cfg.mesale_banner_w_pct + step)), 1
+            )
+            self._rebuild_card_image()
+            self.layer_selected.emit("banner")
+        elif self._layout_cfg.sub_enabled and self._sub_rect_in_stage(stage).contains(pos):
             self._selected_layer = "sub"
             self._layout_cfg.sub_w_pct = round(max(25.0, min(100.0, self._layout_cfg.sub_w_pct + step)), 1)
             self._layout_cfg.sub_h_pct = round(max(12.0, min(65.0, self._layout_cfg.sub_h_pct + step * 0.5)), 1)

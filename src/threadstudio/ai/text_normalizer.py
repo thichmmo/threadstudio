@@ -107,6 +107,11 @@ def normalize_teencode_offline(text: str, *, allow_emotion_tags: bool = False) -
     # Collapse elongated endings like "điiiii" -> "đi"
     cleaned = _REPEAT_CHAR_RE.sub(r"\1", cleaned)
 
+    # Expand percentages & Vietnamese currency shorthand ("15%" -> "15 phần trăm", "200k" / "trăm k" -> "nghìn")
+    cleaned = re.sub(r"(\d+(?:[.,]\d+)?)\s*%", r"\1 phần trăm", cleaned)
+    cleaned = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*[kK]\b", r"\1 nghìn", cleaned)
+    cleaned = re.sub(r"\b(chục|trăm)\s+[kK]\b", r"\1 nghìn", cleaned, flags=re.IGNORECASE)
+
     # Replace whole tokens preserving punctuation
     def _replace_word(match: re.Match[str]) -> str:
         word = match.group(0)
@@ -135,24 +140,27 @@ def normalize_segments_batch(
 ) -> dict[str, str]:
     """Normalize a full list of Thread segments via Gemini (with image OCR) + offline fallback."""
     offline_map: dict[str, str] = {}
+    normalizable: list[SegmentItem] = []
     for seg in segments:
+        if seg.seg_id == "cta_mesale" and seg.spoken_text.strip():
+            offline_map[seg.seg_id] = seg.spoken_text.strip()
+            continue
         base = normalize_teencode_offline(seg.raw_text, allow_emotion_tags=include_emotion_cues)
         offline_map[seg.seg_id] = base or seg.raw_text.strip()
-
-    for seg in segments:
         seg.spoken_text = offline_map[seg.seg_id]
+        normalizable.append(seg)
 
-    if not gemini_api_key.strip() or not segments:
+    if not gemini_api_key.strip() or not normalizable:
         return offline_map
 
     try:
         gemini_map = _call_gemini_batch(
-            segments,
+            normalizable,
             api_key=gemini_api_key.strip(),
             model=gemini_model.strip() or "gemini-2.5-flash",
             include_emotion_cues=include_emotion_cues,
         )
-        for seg in segments:
+        for seg in normalizable:
             if seg.seg_id in gemini_map and gemini_map[seg.seg_id].strip():
                 seg.spoken_text = gemini_map[seg.seg_id].strip()
                 offline_map[seg.seg_id] = seg.spoken_text

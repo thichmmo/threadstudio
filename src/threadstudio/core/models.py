@@ -50,22 +50,35 @@ STAGE_LABELS_VI: dict[str, str] = {
 class LayoutConfig:
     """Normalized percentage coordinates on a 1080x1920 (9:16) canvas."""
 
-    # Comment / Post Card
+    # Comment / Post Card (Safe-Zone tuned above middle B-roll)
     card_x_pct: float = 50.0
-    card_y_pct: float = 28.0
-    card_scale_pct: float = 108.0
-    card_radius_px: int = 0
+    card_y_pct: float = 21.0
+    card_scale_pct: float = 100.0
+    card_radius_px: int = 20
     card_theme: str = "light"  # "light" | "dark"
     hide_username: bool = False
 
-    # Secondary B-Roll / Meme Video
+    # Secondary B-Roll / Meme Video (77% = 832px wide, clears TikTok right-side icons)
     sub_enabled: bool = True
     sub_x_pct: float = 50.0
-    sub_y_pct: float = 64.0
-    sub_w_pct: float = 86.0
-    sub_h_pct: float = 26.0
-    sub_radius_px: int = 0
+    sub_y_pct: float = 49.0
+    sub_w_pct: float = 77.0
+    sub_h_pct: float = 32.0
+    sub_radius_px: int = 30
     sub_fit: str = "cover"  # "cover" | "contain"
+
+    # Mê Sale Safe-Zone Bottom CTA Banner (Kiểu Fix 1: x=124..956, y=1276..1412)
+    mesale_banner_enabled: bool = True
+    mesale_banner_x_pct: float = 50.0
+    mesale_banner_y_pct: float = 70.0
+    mesale_banner_w_pct: float = 77.0
+    mesale_banner_delay_sec: float = 2.5
+    mesale_banner_theme: str = "dark"  # "dark" | "light"
+    mesale_banner_title: str = "Mê Sale: Săn Deal & Hoàn Lúa"
+    mesale_banner_subtitle: str = "Dán link 3 giây trước khi đặt"
+    mesale_banner_shimmer: bool = True
+    mesale_cta_outro_enabled: bool = True
+    show_tiktok_safezone: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -78,16 +91,19 @@ class LayoutConfig:
 
 @dataclass
 class MediaConfig:
-    """Folder paths and audio mixing levels."""
+    """Folder paths, multi-scene switching, and audio mixing levels."""
 
     bg_video_dir: str = ""
     sub_video_dir: str = ""
     bgm_dir: str = ""
     sfx_dir: str = ""
     bgm_enabled: bool = True
-    bgm_volume_pct: int = 20
-    sfx_enabled: bool = False
-    sfx_volume_pct: int = 40
+    bgm_volume_pct: int = 18
+    sfx_enabled: bool = True
+    sfx_volume_pct: int = 28
+    multi_bg_switch: bool = True
+    bg_switch_sec: float = 4.6
+    fast_sub_cut_sec: float = 3.2
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -104,8 +120,9 @@ class PresetProfile:
 
     name: str
     comment_mode: str = CommentMode.TOP_LIKES_WITH_AUTHOR.value
-    max_comments: int = 6
-    voice_speed: float = 1.20
+    max_comments: int = 14
+    target_duration_sec: int = 62
+    voice_speed: float = 1.12
     voice_assign_mode: str = VoiceAssignMode.RANDOM.value
     selected_voices: list[str] = field(default_factory=list)
     media: MediaConfig = field(default_factory=MediaConfig)
@@ -116,6 +133,7 @@ class PresetProfile:
             "name": self.name,
             "comment_mode": self.comment_mode,
             "max_comments": self.max_comments,
+            "target_duration_sec": self.target_duration_sec,
             "voice_speed": self.voice_speed,
             "voice_assign_mode": self.voice_assign_mode,
             "selected_voices": list(self.selected_voices),
@@ -128,8 +146,9 @@ class PresetProfile:
         return cls(
             name=data.get("name", "Mặc định"),
             comment_mode=data.get("comment_mode", CommentMode.TOP_LIKES_WITH_AUTHOR.value),
-            max_comments=int(data.get("max_comments", 6)),
-            voice_speed=float(data.get("voice_speed", 1.20)),
+            max_comments=int(data.get("max_comments", 14)),
+            target_duration_sec=int(data.get("target_duration_sec", 62)),
+            voice_speed=float(data.get("voice_speed", 1.12)),
             voice_assign_mode=data.get("voice_assign_mode", VoiceAssignMode.RANDOM.value),
             selected_voices=list(data.get("selected_voices", [])),
             media=MediaConfig.from_dict(data.get("media", {})),
@@ -183,8 +202,9 @@ class VideoJob:
     # Per-job snapshot of settings so batch jobs stay isolated
     require_review: bool = True
     comment_mode: str = CommentMode.TOP_LIKES_WITH_AUTHOR.value
-    max_comments: int = 6
-    voice_speed: float = 1.20
+    max_comments: int = 14
+    target_duration_sec: int = 62
+    voice_speed: float = 1.12
     voice_assign_mode: str = VoiceAssignMode.RANDOM.value
     selected_voices: list[str] = field(default_factory=list)
     layout: LayoutConfig = field(default_factory=LayoutConfig)

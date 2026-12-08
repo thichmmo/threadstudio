@@ -12,6 +12,7 @@ from fluent_blue.compatibility.qt import QObject, QtCore
 from ..ai.text_normalizer import normalize_segments_batch
 from ..render.card_renderer import render_cards_for_job
 from ..render.ffmpeg_compositor import compose_final_video
+from ..render.mesale_renderer import build_mesale_cta_segment
 from ..scrapers.threads_scraper import parse_manual_script, scrape_threads_url
 from ..tts.router import TTSRouter
 from .config import AppSettings
@@ -137,7 +138,13 @@ class BatchPipelineManager(QObject):
                         media_cache_dir=out_dir / "media-cache",
                         comment_mode=job.comment_mode,
                         max_comments=job.max_comments,
+                        target_duration_sec=job.target_duration_sec,
+                        voice_speed=job.voice_speed,
+                        cta_reserve_sec=8.2 if job.layout.mesale_cta_outro_enabled else 0.0,
                     )
+
+                if job.layout.mesale_cta_outro_enabled and not any(s.seg_id == "cta_mesale" for s in segments):
+                    segments.append(build_mesale_cta_segment())
 
                 job.title_slug = slug
                 job.segments = segments

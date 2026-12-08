@@ -55,13 +55,26 @@ def open_threads_login_session(profile_dir: Path) -> None:
                 pass
 
 
+def estimate_segment_seconds(text: str, voice_speed: float = 1.12, pause_sec: float = 0.30) -> float:
+    """Estimate spoken duration in seconds for a Vietnamese comment (calibrated to CapCut/Edge TTS)."""
+    words = re.findall(r"[a-zA-Z0-9à-ỹÀ-ỸđĐ]+", text)
+    if not words:
+        return 1.2
+    # Calibrated empirical rate: ~4.75 Vietnamese words/sec at 1.0x speed
+    rate = 4.75 * max(0.75, min(1.8, voice_speed))
+    return max(1.5, (len(words) / rate) + pause_sec)
+
+
 def scrape_threads_url(
     url: str,
     *,
     profile_dir: Path,
     media_cache_dir: Path,
     comment_mode: str = CommentMode.TOP_LIKES_WITH_AUTHOR.value,
-    max_comments: int = 6,
+    max_comments: int = 14,
+    target_duration_sec: int = 62,
+    voice_speed: float = 1.12,
+    cta_reserve_sec: float = 8.2,
 ) -> tuple[str, list[SegmentItem]]:
     """Scrape a Threads post URL and return (title_slug, ordered SegmentItems)."""
     from playwright.sync_api import sync_playwright
@@ -103,10 +116,11 @@ def scrape_threads_url(
         page.goto(url.strip(), wait_until="domcontentloaded", timeout=45_000)
         page.wait_for_timeout(2500)
 
-        # Scroll 3 times to load additional comment threads
-        for _ in range(3):
-            page.mouse.wheel(0, 1800)
-            page.wait_for_timeout(900)
+        # Scroll deeper (7 rounds for 60s+ videos) so short-reply posts still have plenty of comments
+        scroll_rounds = 7 if (target_duration_sec >= 50 or max_comments >= 10) else 4
+        for _ in range(scroll_rounds):
+            page.mouse.wheel(0, 2000)
+            page.wait_for_timeout(850)
 
         # Extract embedded Relay/SJS JSON scripts from HTML
         scripts_json = page.evaluate(
@@ -132,7 +146,15 @@ def scrape_threads_url(
 
     root = posts[0]
     replies = posts[1:]
-    filtered = _select_comments(root, replies, comment_mode=comment_mode, max_comments=max_comments)
+    filtered = _select_comments(
+        root,
+        replies,
+        comment_mode=comment_mode,
+        max_comments=max_comments,
+        target_duration_sec=target_duration_sec,
+        voice_speed=voice_speed,
+        cta_reserve_sec=cta_reserve_sec,
+    )
 
     all_items = [root, *filtered]
     segments: list[SegmentItem] = []
@@ -177,13 +199,13 @@ def parse_manual_script(raw_script: str) -> tuple[str, list[SegmentItem]]:
         username = "tac_gia_threads" if idx == 0 else f"nguoi_dung_{idx:02d}"
         likes = max(50, 2400 // (idx + 1))
         text = blk
-        # Support optional `@username: content` prefix
-        m = re.match(r"^@?([a-zA-Z0-9._]{2,30})\s*\|\s*(\d+)\s*:\s*(.+)$", blk, re.DOTALL)
+        # Support optional `@username | likes: content` or `@username | likes\ncontent` prefix
+        m = re.match(r"^@?([a-zA-Z0-9._]{2,30})\s*\|\s*(\d+)(?:\s*:\s*|\s*\n\s*)(.+)$", blk, re.DOTALL)
         if m:
             username, likes_s, text = m.group(1), m.group(2), m.group(3).strip()
             likes = int(likes_s)
         else:
-            m2 = re.match(r"^@([a-zA-Z0-9._]{2,30})\s*:\s*(.+)$", blk, re.DOTALL)
+            m2 = re.match(r"^@([a-zA-Z0-9._]{2,30})(?:\s*:\s*|\s*\n\s*)(.+)$", blk, re.DOTALL)
             if m2:
                 username, text = m2.group(1), m2.group(2).strip()
 
@@ -203,15 +225,20 @@ def parse_manual_script(raw_script: str) -> tuple[str, list[SegmentItem]]:
 
 
 def sample_video1_script() -> str:
-    """Exact viral Vietnamese words thread from Video 1 for instant 1-click benchmarking."""
+    """Viral Vietnamese words thread (~1-minute edition, 11 segments) for instant 1-click benchmarking."""
     return (
         '@yumemikawa | 7800: Có ai thích từ “nức nở” trong tiếng Việt giống mình không. Đối với mình đây là từ mình thích nhất. '
         "Nó rất đặc biệt và mình ko tìm đc bất cứ từ nước ngoài nào cho mình cảm giác giống nó hết\n\n"
         '@threednatam_ | 1100: Từ tiếng Việt mình thích nhất là chữ “thương”. Trong tiếng Anh dù từ nào đi nữa nó cũng không trọn gói được cái tình và cái ý của chữ “thương”.\n\n'
         '@griffin.jinbe.67 | 1000: với t thì là từ “thổn thức”, nó diễn tả cảm xúc dâng trào, gần như nức nở nhưng lại lặng im trong lòng.\n\n'
-        '@putimain | 565: tui thích từ dỗi nữa =)))) kiểu chẳng tìm được cái từ nào ở nc bạn mang cái nghĩa nũng nịu nnay\n\n'
-        '@motchaucay | 410: tôi lại ấn tượng với từ “lả lơi” 😍 nói chung khả năng biểu đạt của tiếng Việt quá đỉnh, chỉ một từ ngữ nhỏ bé, khi đọc lên đã gợi bao nhiêu hình dung\n\n'
-        '@mem_tra_can | 233: của tui là “thanh” tui có cảm giác nó sạch mà nó mát vl :)))'
+        '@putimain | 565: tui thích từ dỗi nữa =)))) kiểu chẳng tìm được cái từ nào ở nc bạn mang cái nghĩa nũng nịu đáng yêu nnay\n\n'
+        '@motchaucay | 410: tôi lại ấn tượng với từ “lả lơi”, nói chung khả năng biểu đạt của tiếng Việt quá đỉnh, chỉ một từ ngữ nhỏ bé khi đọc lên đã gợi bao nhiêu hình dung\n\n'
+        '@mem_tra_can | 350: của tui là chữ “bâng khuâng”, nghe vừa nhẹ tênh vừa man mác buồn mà bảo dịch sang tiếng nước ngoài là chịu chết luôn á\n\n'
+        '@linh.chotdon | 290: còn từ “chênh vênh” của tuổi hai mươi nữa mấy bà ơi, nghe hai chữ thôi đã thấy lơ lửng giữa trời không biết rẽ hướng nào\n\n'
+        '@khoi.langthang | 245: mình mê chữ “bình yên”, phát âm ra thôi đã thấy nhịp thở chậm lại, mọi xô bồ ngoài kia tự dưng dịu hẳn xuống\n\n'
+        '@be_sua_ngot | 210: tui vote chữ “thủ thỉ” nha, nghe nhỏ nhẹ ấm áp kiểu hai người ngồi sát bên nhau kể chuyện đêm khuya vậy đó\n\n'
+        '@anh.nang.chieu | 180: chữ “vấn vương” nữa nè, âm vang cứ ngân dài mãi giống hệt cái cảm giác nhớ nhung chưa dứt được\n\n'
+        '@hoa_cuc_dai | 155: của tui là “thanh”, tui có cảm giác đọc lên nó vừa trong trẻo vừa mát rượi cả tâm hồn luôn'
     )
 
 
@@ -323,6 +350,9 @@ def _select_comments(
     *,
     comment_mode: str,
     max_comments: int,
+    target_duration_sec: int = 62,
+    voice_speed: float = 1.12,
+    cta_reserve_sec: float = 8.2,
 ) -> list[dict[str, Any]]:
     author = root.get("username", "")
     clean: list[dict[str, Any]] = []
@@ -336,17 +366,42 @@ def _select_comments(
 
     if comment_mode == CommentMode.AUTHOR_ONLY.value:
         # Keep chronological order for multi-part author storytelling!
-        author_items = [r for r in clean if r.get("username") == author]
-        return author_items[:max_comments]
+        candidates = [r for r in clean if r.get("username") == author]
+    elif comment_mode == CommentMode.TOP_LIKES_NO_AUTHOR.value:
+        candidates = [r for r in clean if r.get("username") != author]
+        candidates.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
+    else:
+        # TOP_LIKES_WITH_AUTHOR
+        candidates = list(clean)
+        candidates.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
 
-    if comment_mode == CommentMode.TOP_LIKES_NO_AUTHOR.value:
-        others = [r for r in clean if r.get("username") != author]
-        others.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
-        return others[:max_comments]
+    if target_duration_sec <= 0 or not candidates:
+        return candidates[:max_comments]
 
-    # TOP_LIKES_WITH_AUTHOR
-    clean.sort(key=lambda x: int(x.get("likes", 0)), reverse=True)
-    return clean[:max_comments]
+    # Smart duration-budget selection: pull enough comments to hit target_duration_sec (~62s = 1 min)
+    # without overshooting into a 2-3 minute video when comments are long essays.
+    est_sec = estimate_segment_seconds(root.get("text", ""), voice_speed=voice_speed) + max(0.0, cta_reserve_sec) + 0.35
+    hard_cap = max(max_comments, min(30, int(target_duration_sec // 2.8)))
+    min_keep = min(3, max_comments, len(candidates))
+    chosen: list[dict[str, Any]] = []
+
+    for c in candidates[:hard_cap]:
+        c_dur = estimate_segment_seconds(c.get("text", ""), voice_speed=voice_speed)
+        # If we're already close to target (>=88%) and adding a long comment would overshoot >18%, skip/stop
+        if (
+            len(chosen) >= min_keep
+            and est_sec >= target_duration_sec * 0.88
+            and (est_sec + c_dur) > target_duration_sec * 1.18
+        ):
+            if comment_mode == CommentMode.AUTHOR_ONLY.value:
+                break
+            continue
+        chosen.append(c)
+        est_sec += c_dur
+        if len(chosen) >= min_keep and est_sec >= target_duration_sec:
+            break
+
+    return chosen
 
 
 def _download_asset(url: str, cache_dir: Path, prefix: str) -> str:

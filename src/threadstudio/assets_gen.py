@@ -13,12 +13,12 @@ import wave
 import numpy as np
 from PIL import Image, ImageDraw
 
-from .core.config import project_root
+from .core.platform_utils import asset_path, subprocess_no_window_kwargs
 
 
 def ensure_sample_assets(root: Path | None = None) -> Path:
     """Ensure sample background grid video, sub-videos, BGM, and SFX exist."""
-    media_root = root or (project_root() / "assets" / "sample_media")
+    media_root = root or asset_path("sample_media")
     bg_dir = media_root / "bg_grid"
     sub_dir = media_root / "sub_videos"
     bgm_dir = media_root / "bgm"
@@ -63,7 +63,7 @@ def _generate_3d_grid_tunnel_mp4(out_path: Path, width: int = 720, height: int =
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "21",
         str(out_path),
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **subprocess_no_window_kwargs())
     assert proc.stdin is not None
 
     x_cols = np.linspace(-4.2, 4.2, 13)
@@ -132,7 +132,7 @@ def _generate_broll_wave_mp4(out_path: Path, width: int = 640, height: int = 360
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "22",
         str(out_path),
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **subprocess_no_window_kwargs())
     assert proc.stdin is not None
     xs = np.linspace(0, 4 * math.pi, 160)
     for f in range(total_frames):
@@ -164,7 +164,7 @@ def _generate_broll_starfield_mp4(out_path: Path, width: int = 640, height: int 
         "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "22",
         str(out_path),
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **subprocess_no_window_kwargs())
     assert proc.stdin is not None
     for f in range(total_frames):
         img = Image.new("RGB", (width, height), (10, 12, 22))

@@ -1,0 +1,98 @@
+name: Build Windows Portable EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          architecture: "x64"
+          cache: "pip"
+
+      - name: Download Portable FFmpeg & FFprobe (Win64 GPL)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "bin" | Out-Null
+          curl.exe -L --retry 3 -o bin\ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          Expand-Archive -Path bin\ff.zip -DestinationPath bin\_ext -Force
+          $ff = Get-ChildItem -Path bin\_ext -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+          $fp = Get-ChildItem -Path bin\_ext -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          Copy-Item $ff.FullName "bin\ffmpeg.exe" -Force
+          Copy-Item $fp.FullName "bin\ffprobe.exe" -Force
+          Remove-Item -Recurse -Force bin\ff.zip, bin\_ext
+
+      - name: Install Python dependencies & PyInstaller
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip wheel "pyinstaller>=6.6.0"
+          python -m pip install -r requirements.txt
+          python -m pip install -e . --no-deps
+
+      - name: Build ThreadsStudioPro.exe & Assemble Portable Package
+        shell: pwsh
+        run: |
+          $env:FLUENT_BLUE_QT_BINDING = "PyQt6"
+          pyinstaller --noconfirm --clean ThreadsStudioPro.spec
+          Copy-Item -Path "assets" -Destination "dist\ThreadsStudioPro\assets" -Recurse -Force
+          New-Item -ItemType Directory -Force -Path "dist\ThreadsStudioPro\bin" | Out-Null
+          Copy-Item "bin\ffmpeg.exe" "dist\ThreadsStudioPro\bin\ffmpeg.exe" -Force
+          Copy-Item "bin\ffprobe.exe" "dist\ThreadsStudioPro\bin\ffprobe.exe" -Force
+          Copy-Item "HUONG_DAN_WINDOWS.txt" "dist\ThreadsStudioPro\HUONG_DAN_WINDOWS.txt" -Force
+
+          $ShortcutBat = @'
+          @echo off
+          setlocal
+          set "APP_DIR=%~dp0"
+          if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "$ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $sc = $ws.CreateShortcut((Join-Path $desk 'Threads Studio Pro.lnk')); $sc.TargetPath = '%APP_DIR%\ThreadsStudioPro.exe'; $sc.WorkingDirectory = '%APP_DIR%'; $sc.IconLocation = '%APP_DIR%\ThreadsStudioPro.exe,0'; $sc.Save()"
+          echo Da tao bieu tuong Threads Studio Pro ngoai Man hinh Desktop!
+          timeout /t 2 >nul
+          start "" "%APP_DIR%\ThreadsStudioPro.exe"
+          '@
+          Set-Content -Path "dist\ThreadsStudioPro\1_Tao_Icon_Desktop_Va_Mo_App.bat" -Value ($ShortcutBat.Trim()) -Encoding ASCII
+
+          Compress-Archive -Path "dist\ThreadsStudioPro" -DestinationPath "dist\ThreadsStudioPro-Windows-x64-Portable.zip" -Force
+
+      - name: Upload Windows Portable EXE Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ThreadsStudioPro-Windows-x64-Portable
+          path: dist/ThreadsStudioPro-Windows-x64-Portable.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release (on version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Threads Studio Pro ${{ github.ref_name }} — Bản Windows 10/11 Portable (.EXE)"
+          body: |
+            ## 🧵 Threads Studio Pro — Bản Độc Lập Cho Máy Windows 10 / Windows 11 (x64)
+
+            ### ⚡ Cách dùng (Không cần cài Python, không cần cài FFmpeg):
+            1. Tải file **`ThreadsStudioPro-Windows-x64-Portable.zip`** ở mục **Assets** bên dưới về máy Windows.
+            2. Nhấp chuột phải chọn **Extract All (Giải nén)** ra ổ `D:\` hoặc `Desktop`.
+            3. Mở thư mục vừa giải nén:
+               - Nhấp đúp **`1_Tao_Icon_Desktop_Va_Mo_App.bat`** để tự gắn biểu tượng **Threads Studio Pro** ra ngoài màn hình chính Desktop và mở thẳng phần mềm!
+               - Hoặc nhấp đúp trực tiếp **`ThreadsStudioPro.exe`** để dùng ngay.
+
+            ### ✨ Tính năng đã tích hợp sẵn trong bản này:
+            - Chuẩn thời lượng video **~1 phút (`62s+`)** tối ưu giữ chân TikTok / Reels / Shorts.
+            - **Banner Mê Sale Safe-Zone 2 dòng** (`Mê Sale: Săn Deal & Hoàn Lúa` + tự ẩn `2.5s` đầu né bot quét frame đầu) + màn hình iPhone Titanium CTA cuối video.
+            - Đóng gói sẵn **`ffmpeg.exe` + `ffprobe.exe`** (hỗ trợ tự nhận GPU NVIDIA `h264_nvenc`), **29 giọng đọc AI** và **38 clip nền `9:16` + B-roll meme/chill + 21 nhạc/SFX**.
+          files: dist/ThreadsStudioPro-Windows-x64-Portable.zip
+          draft: false
+          prerelease: false
