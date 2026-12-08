@@ -71,7 +71,11 @@ from ..core.models import (
 )
 from ..core.pipeline import BatchPipelineManager
 from ..render.ffmpeg_compositor import nvenc_available
-from ..scrapers.threads_scraper import open_threads_login_session, sample_video1_script
+from ..scrapers.threads_scraper import (
+    discover_viral_vietnamese_threads,
+    open_threads_login_session,
+    sample_video1_script,
+)
 from ..tts.router import TTSRouter, VoiceOption
 from .widgets.stage_canvas import InteractiveStageCanvas
 
@@ -84,6 +88,8 @@ class _AsyncUiBridge(QObject := QtCore.QObject):
     voice_preview_ready = Signal(str)
     voice_preview_failed = Signal(str)
     login_finished = Signal(str)
+    auto_discover_ready = Signal(list, bool)
+    auto_discover_failed = Signal(str)
 
 
 class ThreadsStudioWindow(FluentWindow):
@@ -232,28 +238,60 @@ class ThreadsStudioWindow(FluentWindow):
         col.setSpacing(ThemeManager.spacing(3))
 
         # Section A: Batch Input Panel
+        self._btn_auto_hunt = Button("Tự Kiếm Link Hot", size="small", variant="primary", icon="search")
         btn_demo = Button("Bài Mẫu Video 1", size="small", variant="secondary", icon="zap")
         btn_paste = Button("Dán Link", size="small", variant="ghost", icon="copy")
-        btn_login_quick = Button("Đăng nhập Threads", size="small", variant="outline", icon="user")
+        btn_login_quick = Button("Đăng nhập (Tuỳ chọn)", size="small", variant="outline", icon="user")
         ingest_panel = Panel(
-            title="Nhập Bài Viết Threads (Đơn Lẻ Hoặc Chạy Lô)",
-            actions=[btn_login_quick, btn_demo, btn_paste],
+            title="Nhập Bài Threads Hoặc Để Trống Để Tự Săn Bài Hot",
+            actions=[self._btn_auto_hunt, btn_demo, btn_paste, btn_login_quick],
             padding=3,
         )
 
         self._input_mode_seg = SegmentedControl(
             options=[
-                ("Dán Lô Link Threads", "urls"),
+                ("Tự Săn / Dán Link Threads (Không Cần Đăng Nhập)", "urls"),
                 ("Tự Nhập Kịch Bản", "manual"),
             ],
             value="urls",
         )
         ingest_panel.add(self._input_mode_seg)
 
+        # Auto-Discovery Row: Topic + Optional Keyword + Number of viral posts to hunt
+        auto_row = Stack(direction="horizontal", spacing=3, align="center")
+        self._auto_topic_select = Select(
+            options=[
+                ("Ngẫu nhiên Hot Tiếng Việt", "hot_mix"),
+                ("Tiết kiệm · Chi tiêu · Săn deal", "money_shopping"),
+                ("Chuyện công sở · Đi làm", "office_work"),
+                ("Tâm sự · Chữa lành · Tình cảm", "life_healing"),
+                ("Học sinh · Sinh viên · GenZ", "student_genz"),
+                ("Tin nóng · Giải trí cộng đồng", "news_viral"),
+            ],
+            value="hot_mix",
+        )
+        auto_row.add(FormField("Chủ đề tự săn bài", self._auto_topic_select), 2)
+
+        self._auto_kw_input = Input(
+            placeholder="Từ khoá phụ (VD: sinhvien, tietkiem, @vietcetera) — để trống = tự chọn",
+        )
+        auto_row.add(FormField("Từ khoá / Kênh (tuỳ chọn)", self._auto_kw_input), 2)
+
+        self._auto_count_spin = NumberInput(
+            value=1,
+            minimum=1,
+            maximum=15,
+            step=1,
+            decimals=0,
+        )
+        auto_row.add(FormField("Số bài tự kiếm", self._auto_count_spin), 1)
+        ingest_panel.add(auto_row)
+
         self._batch_input_area = TextArea(
             placeholder=(
-                "Dán 1 hoặc 50 đường link bài viết Threads (mỗi dòng 1 link)...\n"
-                "Ví dụ:\nhttps://www.threads.com/@user/post/ABC123\nhttps://www.threads.com/share/XYZ789"
+                "💡 KHÔNG CẦN ĐĂNG NHẬP & CÓ THỂ ĐỂ TRỐNG Ô NÀY: Bấm thẳng 'Tạo Video Đa Luồng' bên dưới, "
+                "tool sẽ TỰ ĐỘNG săn bài Threads tiếng Việt đang nhiều bình luận và làm ra video cho bạn!\n"
+                "Hoặc bấm 'Tự Kiếm Link Hot' / dán sẵn 1–50 link bài Threads vào đây (mỗi dòng 1 link)."
             ),
             rows=4,
         )
@@ -374,13 +412,14 @@ class ThreadsStudioWindow(FluentWindow):
             searchable=True,
             exportable=False,
             empty_title="Chưa có video nào trong hàng đợi",
-            empty_description="Dán danh sách link Threads hoặc bấm 'Nạp Bài Mẫu Video 1' để chạy thử ngay.",
+            empty_description="Bấm thẳng 'Tạo Video Đa Luồng' (tool tự kiếm bài Threads Việt hot không cần đăng nhập) hoặc dán link riêng.",
         )
         self._queue_table.setMinimumHeight(290)
         queue_panel.add(self._queue_table)
         col.addWidget(queue_panel, 1)
 
         # Wire local buttons
+        self._btn_auto_hunt.clicked.connect(lambda: self._start_auto_discover(auto_enqueue=False))
         btn_demo.clicked.connect(self._load_demo_script)
         btn_paste.clicked.connect(self._paste_links_from_clipboard)
         btn_login_quick.clicked.connect(self._start_threads_login)
@@ -967,6 +1006,8 @@ class ThreadsStudioWindow(FluentWindow):
         self._bridge.voice_preview_ready.connect(self._on_voice_preview_ready)
         self._bridge.voice_preview_failed.connect(self._on_voice_preview_failed)
         self._bridge.login_finished.connect(lambda msg: Toast.show(msg, parent=self, variant="success"))
+        self._bridge.auto_discover_ready.connect(self._on_auto_discover_ready)
+        self._bridge.auto_discover_failed.connect(self._on_auto_discover_failed)
 
         # Layout & Canvas live sync
         self._canvas.layout_edited.connect(self._sync_layout_spinners_from_cfg)
@@ -1106,18 +1147,83 @@ class ThreadsStudioWindow(FluentWindow):
         merged = f"{cur}\n{cb}".strip() if cur else cb
         self._batch_input_area.set_text(merged)
 
+    def _start_auto_discover(self, *, auto_enqueue: bool = False) -> None:
+        self._collect_live_settings()
+        topic_key = str(self._auto_topic_select.value() or "hot_mix")
+        custom_kw = self._auto_kw_input.text().strip()
+        count = max(1, int(self._auto_count_spin.value()))
+        history_dir = self.settings.user_data_dir()
+
+        self._btn_auto_hunt.setEnabled(False)
+        self._btn_enqueue.setEnabled(False)
+        msg = (
+            f"Đang tự động săn {count} bài Threads tiếng Việt đang hot (không cần đăng nhập) để tạo video..."
+            if auto_enqueue
+            else f"Đang tự động kiếm {count} link bài Threads tiếng Việt nhiều bình luận..."
+        )
+        logger.info(msg)
+        Toast.show(msg, parent=self, variant="info", duration=3800)
+
+        def _worker() -> None:
+            try:
+                urls = discover_viral_vietnamese_threads(
+                    topic_key=topic_key,
+                    custom_keyword=custom_kw,
+                    count=count,
+                    history_dir=history_dir,
+                )
+                self._bridge.auto_discover_ready.emit(urls, auto_enqueue)
+            except Exception as exc:
+                self._bridge.auto_discover_failed.emit(str(exc))
+
+        self._ui_pool.submit(_worker)
+
+    def _on_auto_discover_ready(self, urls: list, auto_enqueue: bool) -> None:
+        self._btn_auto_hunt.setEnabled(True)
+        self._btn_enqueue.setEnabled(True)
+        if not urls:
+            Toast.show("Chưa tìm được bài phù hợp, hãy bấm thử lại hoặc chọn chủ đề khác.", parent=self, variant="warning")
+            return
+        self._input_mode_seg.set_value("urls")
+        joined = "\n".join(str(u) for u in urls)
+        self._batch_input_area.set_text(joined)
+        logger.info("Đã tự động săn được %d bài Threads hot: %s", len(urls), ", ".join(str(u) for u in urls))
+        if auto_enqueue:
+            self._last_auto_enqueued_text = joined.strip()
+            self._enqueue_current_input()
+        else:
+            self._last_auto_enqueued_text = ""
+            Toast.show(
+                f"Đã tự kiếm được {len(urls)} link Threads hot! Bấm 'Tạo Video Đa Luồng' để xuất MP4 ngay.",
+                parent=self,
+                variant="success",
+            )
+
+    def _on_auto_discover_failed(self, err_msg: str) -> None:
+        self._btn_auto_hunt.setEnabled(True)
+        self._btn_enqueue.setEnabled(True)
+        logger.error("Tự săn bài Threads thất bại: %s", err_msg)
+        Toast.show(f"Không kết nối được Threads để tự kiếm bài: {err_msg}", parent=self, variant="danger")
+
     def _on_enqueue_clicked(self) -> None:
         self._collect_live_settings()
         raw = self._batch_input_area.text().strip()
-        if not raw:
-            Toast.show("Hãy dán ít nhất 1 link Threads hoặc bấm 'Nạp Bài Mẫu Video 1'.", parent=self, variant="warning")
+        last_auto = getattr(self, "_last_auto_enqueued_text", "")
+        if not raw or (last_auto and raw == last_auto):
+            # Zero-link & zero-login magic: automatically discover fresh viral Vietnamese Threads posts and render!
+            self._start_auto_discover(auto_enqueue=True)
             return
+        self._last_auto_enqueued_text = ""
+        self._enqueue_current_input()
 
+    def _enqueue_current_input(self) -> None:
+        raw = self._batch_input_area.text().strip()
+        if not raw:
+            return
         mode = self._input_mode_seg.value()
         new_jobs: list[VideoJob] = []
 
         if mode == "manual":
-            # Support batching multiple manual scripts separated by `===`
             scripts = [s.strip() for s in raw.split("===") if s.strip()]
             for sc in scripts:
                 new_jobs.append(self._snapshot_new_job(manual_script=sc))
@@ -1125,15 +1231,15 @@ class ThreadsStudioWindow(FluentWindow):
             lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
             urls = [ln for ln in lines if ln.startswith("http")]
             if not urls:
-                # User pasted plain story text while in URL mode — handle gracefully!
                 new_jobs.append(self._snapshot_new_job(manual_script=raw))
             else:
                 for u in urls:
                     new_jobs.append(self._snapshot_new_job(source_url=u))
 
+        # Clear URL input after queuing when auto-hunting so clicking "Tạo Video Đa Luồng" again hunts fresh posts!
         self.pipeline.enqueue_jobs(new_jobs)
         self._refresh_queue_table()
-        Toast.show(f"Đã đẩy {len(new_jobs)} tác vụ vào bể xử lý đa luồng!", parent=self, variant="info")
+        Toast.show(f"Đã đẩy {len(new_jobs)} bài vào luồng tạo video tự động!", parent=self, variant="success")
 
     def _snapshot_new_job(self, *, source_url: str = "", manual_script: str = "") -> VideoJob:
         return VideoJob(

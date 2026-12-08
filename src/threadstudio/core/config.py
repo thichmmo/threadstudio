@@ -44,8 +44,9 @@ class AppSettings:
     max_render_workers: int = 2
     prefer_nvenc: bool = True
 
-    # Active workspace defaults (~1-minute TikTok retention sweet spot)
-    require_review_default: bool = True
+    # Active workspace defaults (~1-minute TikTok retention sweet spot, 1-click end-to-end render)
+    require_review_default: bool = False
+    auto_hunt_upgraded: bool = True
     comment_mode: str = CommentMode.TOP_LIKES_WITH_AUTHOR.value
     max_comments: int = 14
     target_duration_sec: int = 62
@@ -90,6 +91,7 @@ class AppSettings:
             "max_render_workers": self.max_render_workers,
             "prefer_nvenc": self.prefer_nvenc,
             "require_review_default": self.require_review_default,
+            "auto_hunt_upgraded": self.auto_hunt_upgraded,
             "comment_mode": self.comment_mode,
             "max_comments": self.max_comments,
             "target_duration_sec": self.target_duration_sec,
@@ -182,6 +184,8 @@ class AppSettings:
         if clean_out != raw_out:
             healed_paths = True
 
+        needs_autohunt_upgrade = not bool(raw.get("auto_hunt_upgraded", False))
+
         inst = cls(
             theme=raw.get("theme", "dark"),
             gemini_api_key=raw.get("gemini_api_key", ""),
@@ -195,7 +199,8 @@ class AppSettings:
             max_tts_workers=int(raw.get("max_tts_workers", 4)),
             max_render_workers=int(raw.get("max_render_workers", 2)),
             prefer_nvenc=bool(raw.get("prefer_nvenc", True)),
-            require_review_default=bool(raw.get("require_review_default", True)),
+            require_review_default=False if needs_autohunt_upgrade else bool(raw.get("require_review_default", False)),
+            auto_hunt_upgraded=True,
             comment_mode=raw.get("comment_mode", CommentMode.TOP_LIKES_WITH_AUTHOR.value),
             max_comments=14 if needs_1min_upgrade else int(raw.get("max_comments", 14)),
             target_duration_sec=int(raw.get("target_duration_sec", 62)),
@@ -216,7 +221,7 @@ class AppSettings:
             presets=presets,
             output_root=clean_out,
         )
-        if is_legacy_cfg or needs_ocr_upgrade or needs_1min_upgrade or healed_paths:
+        if is_legacy_cfg or needs_ocr_upgrade or needs_1min_upgrade or healed_paths or needs_autohunt_upgrade:
             inst.save(cfg_path)
         return inst
 
