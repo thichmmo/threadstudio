@@ -3,28 +3,183 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import logging
+import math
 from pathlib import Path
+import sys
 from typing import Any
 
 from .models import CommentMode, LayoutConfig, MediaConfig, PresetProfile, VoiceAssignMode
-from .platform_utils import app_root, asset_path
+from .ota_updater import DEFAULT_OTA_MANIFEST_URL
+from .platform_utils import app_root, asset_path, atomic_write_text, writable_data_root
+
+logger = logging.getLogger("threadstudio")
+
+_EXCLUDED_VOICE_FULL_IDS = frozenset({
+    "capcut:multi_male_felipe_uranus_bigtts",
+    "multi_male_felipe_uranus_bigtts",
+})
+_FALLBACK_VOICE_ID = "capcut:BV421_vivn_streaming"
+
+_DEFAULT_VOICES: list[str] = [
+    "capcut:BV421_vivn_streaming",
+    "capcut:BV074_streaming",
+    "capcut:vi_female_huong",
+    "capcut:BV075_streaming",
+]
+
+_VALID_THEMES = ("dark", "light", "high-contrast")
+_VALID_COMMENT_MODES = tuple(m.value for m in CommentMode)
+_VALID_VOICE_ASSIGN_MODES = tuple(m.value for m in VoiceAssignMode)
 
 
 def project_root() -> Path:
     return app_root()
 
 
-def _heal_dir(raw_dir: str, fallback: str) -> str:
-    if not raw_dir:
+def _is_posix_only_path_on_win(raw_path: str) -> bool:
+    """Return True for POSIX paths like '/Users/...' on Windows, while preserving UNC '//server/share'."""
+    return sys.platform == "win32" and raw_path.startswith("/") and not raw_path.startswith("//")
+
+
+def _heal_dir(raw_dir: Any, fallback: str) -> str:
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        return fallback
+    cleaned = raw_dir.strip()
+    if _is_posix_only_path_on_win(cleaned):
         return fallback
     try:
-        p = Path(raw_dir)
-        # Remap POSIX paths on Windows (e.g. "/Users/...") or missing relocated folders
-        if (raw_dir.startswith("/") and Path("C:/").exists()) or not p.exists():
+        p = Path(cleaned)
+        if not p.is_dir():
             return fallback
     except Exception:
         return fallback
-    return raw_dir
+    return cleaned
+
+
+def _heal_output_dir(raw_dir: Any) -> str:
+    """Validate custom output_root without erasing valid paths whose parent exists or drive is unmounted."""
+    if not isinstance(raw_dir, str) or not raw_dir.strip():
+        return ""
+    cleaned = raw_dir.strip()
+    if _is_posix_only_path_on_win(cleaned):
+        return ""
+    try:
+        p = Path(cleaned)
+        if p.exists():
+            return cleaned if p.is_dir() else ""
+        if p.parent.is_dir():
+            return cleaned
+        # Preserve Windows drive-letter or UNC paths (e.g. external drive / NAS temporarily unmounted)
+        if sys.platform == "win32":
+            is_drive = len(cleaned) >= 2 and cleaned[0].isalpha() and cleaned[1] == ":"
+            is_unc = cleaned.startswith(("\\\\", "//")) and len(cleaned) > 2
+            if is_drive or is_unc:
+                return cleaned
+        elif p.is_absolute():
+            return cleaned
+    except Exception:
+        return ""
+    return ""
+
+
+def _safe_int(raw: dict[str, Any], key: str, default: int, lo: int, hi: int) -> int:
+    if key not in raw:
+        return default
+    val = raw.get(key)
+    if isinstance(val, bool) or val is None:
+        logger.warning("Cài đặt '%s' không hợp lệ (%r), dùng mặc định %d.", key, val, default)
+        return default
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        try:
+            fnum = float(val)
+            if not math.isfinite(fnum):
+                raise ValueError("non-finite")
+            num = int(round(fnum))
+        except (TypeError, ValueError):
+            logger.warning("Cài đặt '%s' không hợp lệ (%r), dùng mặc định %d.", key, val, default)
+            return default
+    clamped = max(lo, min(hi, num))
+    if clamped != num:
+        logger.warning("Cài đặt '%s'=%d vượt ngưỡng [%d..%d], tự điều chỉnh thành %d.", key, num, lo, hi, clamped)
+    return clamped
+
+
+def _safe_float(raw: dict[str, Any], key: str, default: float, lo: float, hi: float) -> float:
+    if key not in raw:
+        return default
+    val = raw.get(key)
+    if isinstance(val, bool) or val is None:
+        logger.warning("Cài đặt '%s' không hợp lệ (%r), dùng mặc định %.2f.", key, val, default)
+        return default
+    try:
+        num = float(val)
+        if not math.isfinite(num):
+            raise ValueError("non-finite")
+    except (TypeError, ValueError):
+        logger.warning("Cài đặt '%s' không hợp lệ (%r), dùng mặc định %.2f.", key, val, default)
+        return default
+    clamped = max(lo, min(hi, num))
+    if clamped != num:
+        logger.warning("Cài đặt '%s'=%.2f vượt ngưỡng [%.2f..%.2f], tự điều chỉnh thành %.2f.", key, num, lo, hi, clamped)
+    return clamped
+
+
+def _safe_bool(raw: dict[str, Any], key: str, default: bool) -> bool:
+    if key not in raw:
+        return default
+    val = raw.get(key)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    logger.warning("Cài đặt '%s' không hợp lệ (%r), dùng mặc định %r.", key, val, default)
+    return default
+
+
+def _safe_str(raw: dict[str, Any], key: str, default: str = "") -> str:
+    if key not in raw:
+        return default
+    val = raw.get(key)
+    if isinstance(val, str):
+        return val
+    if val is None:
+        logger.warning("Cài đặt '%s' là null, dùng mặc định %r.", key, default)
+        return default
+    logger.warning("Cài đặt '%s' sai kiểu (%r), dùng mặc định %r.", key, type(val).__name__, default)
+    return default
+
+
+def _safe_choice(raw: dict[str, Any], key: str, choices: tuple[str, ...], default: str) -> str:
+    if key not in raw:
+        return default
+    val = raw.get(key)
+    if isinstance(val, str) and val in choices:
+        return val
+    logger.warning("Cài đặt '%s' không hợp lệ (%r), dùng mặc định %r.", key, val, default)
+    return default
+
+
+def _safe_voices(raw: dict[str, Any], key: str, default: list[str]) -> list[str]:
+    if key not in raw:
+        return list(default)
+    val = raw.get(key)
+    if not isinstance(val, list):
+        logger.warning("Cài đặt '%s' không hợp lệ (%r), dùng danh sách giọng mặc định.", key, val)
+        return list(default)
+    cleaned = [v.strip() for v in val if isinstance(v, str) and v.strip()]
+    if not cleaned:
+        logger.warning("Cài đặt '%s' trống, dùng danh sách giọng mặc định.", key)
+        return list(default)
+    return cleaned
 
 
 @dataclass
@@ -53,26 +208,21 @@ class AppSettings:
     voice_speed: float = 1.12
     preview_voice_id: str = "capcut:BV421_vivn_streaming"
     voice_assign_mode: str = VoiceAssignMode.RANDOM.value
-    selected_voices: list[str] = field(
-        default_factory=lambda: [
-            "capcut:BV421_vivn_streaming",
-            "capcut:BV075_streaming",
-            "capcut:BV074_streaming",
-            "capcut:multi_male_felipe_uranus_bigtts",
-        ]
-    )
+    selected_voices: list[str] = field(default_factory=lambda: list(_DEFAULT_VOICES))
     layout: LayoutConfig = field(default_factory=LayoutConfig)
     media: MediaConfig = field(default_factory=MediaConfig)
     presets: list[PresetProfile] = field(default_factory=list)
     output_root: str = ""
+    auto_check_updates: bool = True
+    ota_manifest_url: str = DEFAULT_OTA_MANIFEST_URL
 
     def resolved_output_root(self) -> Path:
-        p = Path(self.output_root) if self.output_root else (project_root() / "output")
+        p = Path(self.output_root) if self.output_root else (writable_data_root() / "output")
         p.mkdir(parents=True, exist_ok=True)
         return p
 
     def user_data_dir(self) -> Path:
-        p = project_root() / "user_data"
+        p = writable_data_root() / "user_data"
         p.mkdir(parents=True, exist_ok=True)
         return p
 
@@ -103,11 +253,13 @@ class AppSettings:
             "media": self.media.to_dict(),
             "presets": [p.to_dict() for p in self.presets],
             "output_root": self.output_root,
+            "auto_check_updates": self.auto_check_updates,
+            "ota_manifest_url": self.ota_manifest_url,
         }
 
     @classmethod
     def load(cls, path: Path | None = None) -> AppSettings:
-        cfg_path = path or (project_root() / "user_data" / "settings.json")
+        cfg_path = path or (writable_data_root() / "user_data" / "settings.json")
         sample_root = asset_path("sample_media")
         default_media = MediaConfig(
             bg_video_dir=str(sample_root / "bg_grid"),
@@ -122,113 +274,182 @@ class AppSettings:
             bg_switch_sec=4.6,
             fast_sub_cut_sec=3.2,
         )
-        if not cfg_path.exists():
-            inst = cls(media=default_media, presets=_default_presets(sample_root))
-            inst.save(cfg_path)
-            return inst
-        try:
-            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
-        except Exception:
+
+        def _default_inst() -> AppSettings:
             return cls(media=default_media, presets=_default_presets(sample_root))
 
-        raw_layout = raw.get("layout", {})
-        is_legacy_cfg = "mesale_banner_enabled" not in raw_layout
-        needs_1min_upgrade = "target_duration_sec" not in raw
-        needs_ocr_upgrade = (
-            not is_legacy_cfg
-            and (
-                "mesale_banner_delay_sec" not in raw_layout
-                or raw_layout.get("mesale_banner_title") == "Mê Sale: Mua sắm & Hoàn tiền"
+        if not cfg_path.exists():
+            inst = _default_inst()
+            try:
+                inst.save(cfg_path)
+            except Exception as exc:
+                logger.warning("Không thể lưu settings.json khởi tạo (%s): %s", cfg_path, exc)
+            return inst
+
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("settings.json bị lỗi cú pháp (%s), khôi phục cấu hình mặc định.", exc)
+            return _default_inst()
+
+        if not isinstance(raw, dict):
+            logger.warning("settings.json phải là JSON object (nhận %s), khôi phục mặc định.", type(raw).__name__)
+            return _default_inst()
+
+        try:
+            raw_layout_val = raw.get("layout")
+            if raw_layout_val is not None and not isinstance(raw_layout_val, dict):
+                logger.warning("Cài đặt 'layout' sai kiểu (%r), dùng mặc định.", type(raw_layout_val).__name__)
+            raw_layout: dict[str, Any] = raw_layout_val if isinstance(raw_layout_val, dict) else {}
+
+            raw_media_val = raw.get("media")
+            if raw_media_val is not None and not isinstance(raw_media_val, dict):
+                logger.warning("Cài đặt 'media' sai kiểu (%r), dùng mặc định.", type(raw_media_val).__name__)
+            raw_media: dict[str, Any] = raw_media_val if isinstance(raw_media_val, dict) else {}
+
+            is_legacy_cfg = "mesale_banner_enabled" not in raw_layout
+            needs_1min_upgrade = "target_duration_sec" not in raw
+            needs_ocr_upgrade = (
+                not is_legacy_cfg
+                and (
+                    "mesale_banner_delay_sec" not in raw_layout
+                    or raw_layout.get("mesale_banner_title") == "Mê Sale: Mua sắm & Hoàn tiền"
+                )
             )
-        )
-        layout = LayoutConfig() if is_legacy_cfg else LayoutConfig.from_dict(raw_layout)
-        if needs_ocr_upgrade:
-            if layout.mesale_banner_title == "Mê Sale: Mua sắm & Hoàn tiền":
-                layout.mesale_banner_title = "Mê Sale: Săn Deal & Hoàn Lúa"
-            if layout.mesale_banner_subtitle == "Dán link 3 giây trước khi mua":
-                layout.mesale_banner_subtitle = "Dán link 3 giây trước khi đặt"
-            if "mesale_banner_delay_sec" not in raw_layout:
-                layout.mesale_banner_delay_sec = 2.5
 
-        media = default_media if is_legacy_cfg else MediaConfig.from_dict(raw.get("media", {}))
-        healed_paths = False
-        for attr in ("bg_video_dir", "sub_video_dir", "bgm_dir", "sfx_dir"):
-            old_v = getattr(media, attr)
-            new_v = _heal_dir(old_v, getattr(default_media, attr))
-            if new_v != old_v:
-                setattr(media, attr, new_v)
-                healed_paths = True
+            # Non-destructive migration: preserve existing user layout & media fields, only fill missing keys
+            layout = LayoutConfig.from_dict(raw_layout)
+            if needs_ocr_upgrade:
+                if layout.mesale_banner_title == "Mê Sale: Mua sắm & Hoàn tiền":
+                    layout.mesale_banner_title = "Mê Sale: Săn Deal & Hoàn Lúa"
+                if layout.mesale_banner_subtitle == "Dán link 3 giây trước khi mua":
+                    layout.mesale_banner_subtitle = "Dán link 3 giây trước khi đặt"
+                if "mesale_banner_delay_sec" not in raw_layout:
+                    layout.mesale_banner_delay_sec = 2.5
 
-        presets_raw = raw.get("presets", [])
-        presets = [PresetProfile.from_dict(p) for p in presets_raw] if presets_raw else _default_presets(sample_root)
-        for p in presets:
+            media = MediaConfig.from_dict(raw_media)
+            healed_paths = False
             for attr in ("bg_video_dir", "sub_video_dir", "bgm_dir", "sfx_dir"):
-                old_pv = getattr(p.media, attr)
-                new_pv = _heal_dir(old_pv, getattr(default_media, attr))
-                if new_pv != old_pv:
-                    setattr(p.media, attr, new_pv)
+                old_v = getattr(media, attr)
+                new_v = _heal_dir(old_v, getattr(default_media, attr))
+                if new_v != old_v:
+                    setattr(media, attr, new_v)
                     healed_paths = True
 
-        default_mesale_preset = _default_presets(sample_root)[0]
-        if not any("Mê Sale" in p.name for p in presets):
-            presets.insert(0, default_mesale_preset)
-        else:
-            for idx_p, p in enumerate(presets):
-                if "Mê Sale" in p.name and (
-                    p.layout.mesale_banner_title == "Mê Sale: Mua sắm & Hoàn tiền" or needs_1min_upgrade
-                ):
-                    presets[idx_p] = default_mesale_preset
+            presets_raw = raw.get("presets")
+            presets: list[PresetProfile] = []
+            if isinstance(presets_raw, list):
+                for idx_raw, item in enumerate(presets_raw):
+                    if isinstance(item, dict):
+                        presets.append(PresetProfile.from_dict(item))
+                    else:
+                        logger.warning("Bỏ qua preset[%d] sai kiểu (%r).", idx_raw, type(item).__name__)
+            elif presets_raw is not None:
+                logger.warning("Cài đặt 'presets' sai kiểu (%r), dùng danh sách preset mặc định.", type(presets_raw).__name__)
+            if not presets:
+                presets = _default_presets(sample_root)
 
-        raw_out = raw.get("output_root", "")
-        clean_out = _heal_dir(raw_out, "") if raw_out else ""
-        if clean_out != raw_out:
-            healed_paths = True
+            for p in presets:
+                for attr in ("bg_video_dir", "sub_video_dir", "bgm_dir", "sfx_dir"):
+                    old_pv = getattr(p.media, attr)
+                    new_pv = _heal_dir(old_pv, getattr(default_media, attr))
+                    if new_pv != old_pv:
+                        setattr(p.media, attr, new_pv)
+                        healed_paths = True
+                if p.selected_voices:
+                    filtered_pv = [v for v in p.selected_voices if v.strip() not in _EXCLUDED_VOICE_FULL_IDS]
+                    if len(filtered_pv) != len(p.selected_voices):
+                        p.selected_voices = filtered_pv or [_FALLBACK_VOICE_ID]
+                        healed_paths = True
 
-        needs_autohunt_upgrade = not bool(raw.get("auto_hunt_upgraded", False))
+            default_mesale_preset = _default_presets(sample_root)[0]
+            if not any("Mê Sale" in p.name for p in presets):
+                presets.insert(0, default_mesale_preset)
+            else:
+                for p in presets:
+                    if "Mê Sale" in p.name:
+                        if p.layout.mesale_banner_title == "Mê Sale: Mua sắm & Hoàn tiền":
+                            p.layout.mesale_banner_title = "Mê Sale: Săn Deal & Hoàn Lúa"
+                        if p.layout.mesale_banner_subtitle == "Dán link 3 giây trước khi mua":
+                            p.layout.mesale_banner_subtitle = "Dán link 3 giây trước khi đặt"
 
-        inst = cls(
-            theme=raw.get("theme", "dark"),
-            gemini_api_key=raw.get("gemini_api_key", ""),
-            gemini_model=raw.get("gemini_model", "gemini-2.5-flash"),
-            vieneu_endpoint=raw.get("vieneu_endpoint", ""),
-            vieneu_clone_ref_audio=raw.get("vieneu_clone_ref_audio", ""),
-            vieneu_clone_ref_text=raw.get("vieneu_clone_ref_text", ""),
-            capcut_device_json=raw.get("capcut_device_json", ""),
-            max_scrape_workers=int(raw.get("max_scrape_workers", 2)),
-            max_ai_workers=int(raw.get("max_ai_workers", 4)),
-            max_tts_workers=int(raw.get("max_tts_workers", 4)),
-            max_render_workers=int(raw.get("max_render_workers", 2)),
-            prefer_nvenc=bool(raw.get("prefer_nvenc", True)),
-            require_review_default=False if needs_autohunt_upgrade else bool(raw.get("require_review_default", False)),
-            auto_hunt_upgraded=True,
-            comment_mode=raw.get("comment_mode", CommentMode.TOP_LIKES_WITH_AUTHOR.value),
-            max_comments=14 if needs_1min_upgrade else int(raw.get("max_comments", 14)),
-            target_duration_sec=int(raw.get("target_duration_sec", 62)),
-            voice_speed=1.12 if needs_1min_upgrade else float(raw.get("voice_speed", 1.12)),
-            preview_voice_id=raw.get("preview_voice_id", "capcut:BV421_vivn_streaming"),
-            voice_assign_mode=raw.get("voice_assign_mode", VoiceAssignMode.RANDOM.value),
-            selected_voices=raw.get(
-                "selected_voices",
-                [
-                    "capcut:BV421_vivn_streaming",
-                    "capcut:BV075_streaming",
-                    "capcut:BV074_streaming",
-                    "capcut:multi_male_felipe_uranus_bigtts",
-                ],
-            ),
-            layout=layout,
-            media=media,
-            presets=presets,
-            output_root=clean_out,
-        )
-        if is_legacy_cfg or needs_ocr_upgrade or needs_1min_upgrade or healed_paths or needs_autohunt_upgrade:
-            inst.save(cfg_path)
-        return inst
+            raw_out = raw.get("output_root", "")
+            if raw_out is not None and not isinstance(raw_out, str):
+                logger.warning("Cài đặt 'output_root' sai kiểu (%r), đặt lại mặc định.", type(raw_out).__name__)
+                raw_out = ""
+            clean_out = _heal_output_dir(raw_out) if raw_out else ""
+            if clean_out != (raw_out or ""):
+                healed_paths = True
+
+            needs_autohunt_upgrade = not _safe_bool(raw, "auto_hunt_upgraded", False)
+
+            loaded_preview_voice = (
+                _safe_str(raw, "preview_voice_id", _FALLBACK_VOICE_ID).strip() or _FALLBACK_VOICE_ID
+            )
+            if loaded_preview_voice in _EXCLUDED_VOICE_FULL_IDS:
+                loaded_preview_voice = _FALLBACK_VOICE_ID
+                healed_paths = True
+
+            loaded_selected_voices = _safe_voices(raw, "selected_voices", _DEFAULT_VOICES)
+            filtered_selected_voices = [
+                v for v in loaded_selected_voices if v.strip() not in _EXCLUDED_VOICE_FULL_IDS
+            ]
+            if len(filtered_selected_voices) != len(loaded_selected_voices):
+                loaded_selected_voices = filtered_selected_voices or [_FALLBACK_VOICE_ID]
+                healed_paths = True
+
+            inst = cls(
+                theme=_safe_choice(raw, "theme", _VALID_THEMES, "dark"),
+                gemini_api_key=_safe_str(raw, "gemini_api_key", ""),
+                gemini_model=_safe_str(raw, "gemini_model", "gemini-2.5-flash") or "gemini-2.5-flash",
+                vieneu_endpoint=_safe_str(raw, "vieneu_endpoint", ""),
+                vieneu_clone_ref_audio=_safe_str(raw, "vieneu_clone_ref_audio", ""),
+                vieneu_clone_ref_text=_safe_str(raw, "vieneu_clone_ref_text", ""),
+                capcut_device_json=_safe_str(raw, "capcut_device_json", ""),
+                max_scrape_workers=_safe_int(raw, "max_scrape_workers", 2, 1, 6),
+                max_ai_workers=_safe_int(raw, "max_ai_workers", 4, 1, 12),
+                max_tts_workers=_safe_int(raw, "max_tts_workers", 4, 1, 12),
+                max_render_workers=_safe_int(raw, "max_render_workers", 2, 1, 6),
+                prefer_nvenc=_safe_bool(raw, "prefer_nvenc", True),
+                require_review_default=(
+                    False if needs_autohunt_upgrade else _safe_bool(raw, "require_review_default", False)
+                ),
+                auto_hunt_upgraded=True,
+                comment_mode=_safe_choice(
+                    raw, "comment_mode", _VALID_COMMENT_MODES, CommentMode.TOP_LIKES_WITH_AUTHOR.value
+                ),
+                max_comments=14 if needs_1min_upgrade else _safe_int(raw, "max_comments", 14, 1, 40),
+                target_duration_sec=_safe_int(raw, "target_duration_sec", 62, 0, 180),
+                voice_speed=1.12 if needs_1min_upgrade else _safe_float(raw, "voice_speed", 1.12, 0.75, 1.8),
+                preview_voice_id=loaded_preview_voice,
+                voice_assign_mode=_safe_choice(
+                    raw, "voice_assign_mode", _VALID_VOICE_ASSIGN_MODES, VoiceAssignMode.RANDOM.value
+                ),
+                selected_voices=loaded_selected_voices,
+                layout=layout,
+                media=media,
+                presets=presets,
+                output_root=clean_out,
+                auto_check_updates=_safe_bool(raw, "auto_check_updates", True),
+                ota_manifest_url=(
+                    _safe_str(raw, "ota_manifest_url", DEFAULT_OTA_MANIFEST_URL).strip()
+                    or DEFAULT_OTA_MANIFEST_URL
+                ),
+            )
+            if is_legacy_cfg or needs_ocr_upgrade or needs_1min_upgrade or healed_paths or needs_autohunt_upgrade:
+                try:
+                    inst.save(cfg_path)
+                except Exception as exc:
+                    logger.warning("Không thể lưu settings.json sau nâng cấp: %s", exc)
+            return inst
+        except Exception as exc:
+            logger.warning("Lỗi không mong đợi khi nạp settings.json (%s), khôi phục mặc định.", exc)
+            return _default_inst()
 
     def save(self, path: Path | None = None) -> None:
-        cfg_path = path or (project_root() / "user_data" / "settings.json")
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        cfg_path.write_text(json.dumps(self.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        cfg_path = path or (writable_data_root() / "user_data" / "settings.json")
+        payload = json.dumps(self.to_dict(), ensure_ascii=False, indent=2)
+        atomic_write_text(cfg_path, payload, encoding="utf-8")
 
 
 def _default_presets(sample_root: Path) -> list[PresetProfile]:
@@ -244,7 +465,7 @@ def _default_presets(sample_root: Path) -> list[PresetProfile]:
                 "capcut:BV421_vivn_streaming",
                 "capcut:BV075_streaming",
                 "capcut:BV074_streaming",
-                "capcut:multi_male_felipe_uranus_bigtts",
+                "capcut:vi_female_huong",
             ],
             media=MediaConfig(
                 bg_video_dir=str(sample_root / "bg_grid"),
@@ -293,7 +514,7 @@ def _default_presets(sample_root: Path) -> list[PresetProfile]:
                 "capcut:BV421_vivn_streaming",
                 "capcut:BV075_streaming",
                 "capcut:BV074_streaming",
-                "capcut:multi_male_felipe_uranus_bigtts",
+                "capcut:vi_female_huong",
             ],
             media=MediaConfig(
                 bg_video_dir=str(sample_root / "bg_grid"),
@@ -328,7 +549,7 @@ def _default_presets(sample_root: Path) -> list[PresetProfile]:
             max_comments=10,
             voice_speed=1.15,
             voice_assign_mode=VoiceAssignMode.SINGLE.value,
-            selected_voices=["capcut:multi_male_felipe_uranus_bigtts"],
+            selected_voices=["capcut:BV421_vivn_streaming"],
             media=MediaConfig(
                 bg_video_dir=str(sample_root / "bg_grid"),
                 sub_video_dir=str(sample_root / "sub_videos"),
@@ -351,6 +572,8 @@ def _default_presets(sample_root: Path) -> list[PresetProfile]:
                 sub_w_pct=88.0,
                 sub_h_pct=24.0,
                 sub_radius_px=12,
+                mesale_banner_enabled=False,
+                mesale_cta_outro_enabled=False,
             ),
         ),
         PresetProfile(
@@ -375,6 +598,9 @@ def _default_presets(sample_root: Path) -> list[PresetProfile]:
                 sfx_enabled=True,
                 sfx_volume_pct=40,
             ),
-            layout=LayoutConfig(),
+            layout=LayoutConfig(
+                mesale_banner_enabled=False,
+                mesale_cta_outro_enabled=False,
+            ),
         ),
     ]

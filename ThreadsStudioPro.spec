@@ -1,7 +1,8 @@
 # -*- mode: python ; coding: utf-8 -*-
 """PyInstaller spec for building standalone ThreadsStudioPro.exe on Windows x64."""
+import sys
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules, copy_metadata
+from PyInstaller.utils.hooks import collect_all, collect_submodules, copy_metadata
 
 ROOT = Path(SPECPATH).resolve()
 
@@ -14,23 +15,36 @@ hiddenimports = [
     "PyQt6.QtMultimedia",
     "PyQt6.QtMultimediaWidgets",
     "PyQt6.QtSvg",
-    "PIL._tkinter_finder",
 ]
 
-for pkg in ("fluent_blue", "capcut_tts_api", "edge_tts", "soundfile", "playwright"):
+REQUIRED_COLLECT_PACKAGES = ("fluent_blue", "capcut_tts_api", "edge_tts")
+OPTIONAL_COLLECT_PACKAGES = ("soundfile", "playwright")
+
+for pkg in REQUIRED_COLLECT_PACKAGES:
     try:
         p_datas, p_bins, p_hidden = collect_all(pkg)
         datas += p_datas
         binaries += p_bins
         hiddenimports += p_hidden
-    except Exception:
-        pass
+    except Exception as exc:
+        raise RuntimeError(
+            f"Failed to collect required package '{pkg}' for PyInstaller build: {exc}"
+        ) from exc
+
+for pkg in OPTIONAL_COLLECT_PACKAGES:
+    try:
+        p_datas, p_bins, p_hidden = collect_all(pkg)
+        datas += p_datas
+        binaries += p_bins
+        hiddenimports += p_hidden
+    except Exception as exc:
+        print(f"[WARN] Optional package '{pkg}' could not be collected: {exc}", file=sys.stderr)
 
 for meta_pkg in ("fluent-blue", "edge-tts", "playwright", "soundfile", "aiohttp", "requests"):
     try:
         datas += copy_metadata(meta_pkg)
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[WARN] Could not copy metadata for '{meta_pkg}': {exc}", file=sys.stderr)
 
 hiddenimports += collect_submodules("threadstudio")
 

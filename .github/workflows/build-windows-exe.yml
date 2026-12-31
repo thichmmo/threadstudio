@@ -7,14 +7,18 @@ on:
       - "v*"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows:
     runs-on: windows-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python 3.11 (x64)
         uses: actions/setup-python@v5
@@ -27,10 +31,12 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "bin" | Out-Null
-          curl.exe -L --retry 3 -o bin\ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          curl.exe -fL --retry 3 -o bin\ff.zip "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download portable FFmpeg (curl exit code: $LASTEXITCODE)" }
           Expand-Archive -Path bin\ff.zip -DestinationPath bin\_ext -Force
           $ff = Get-ChildItem -Path bin\_ext -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
           $fp = Get-ChildItem -Path bin\_ext -Recurse -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ff -or -not $fp) { throw "ffmpeg.exe or ffprobe.exe not found in downloaded archive" }
           Copy-Item $ff.FullName "bin\ffmpeg.exe" -Force
           Copy-Item $fp.FullName "bin\ffprobe.exe" -Force
           Remove-Item -Recurse -Force bin\ff.zip, bin\_ext
@@ -45,39 +51,173 @@ jobs:
       - name: Verify parallel FFmpeg & WAV handling on native Windows (no WinError 32)
         shell: pwsh
         run: |
-          python -c "from concurrent.futures import ThreadPoolExecutor; from pathlib import Path; from threadstudio.core.platform_utils import configure_runtime_environment, run_subprocess_safe, warmup_ffmpeg_once; configure_runtime_environment(); warmup_ffmpeg_once(); Path('bin/_t').mkdir(exist_ok=True); fn = lambda i: run_subprocess_safe(['ffmpeg', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '0.2', f'bin/_t/t_{i}.wav'], text=True).returncode; res = list(ThreadPoolExecutor(max_workers=4).map(fn, range(8))); assert all(r == 0 for r in res), res; Remove_ok = True"
+          python -c "from concurrent.futures import ThreadPoolExecutor; from pathlib import Path; from threadstudio.core.platform_utils import configure_runtime_environment, run_subprocess_safe, warmup_ffmpeg_once; configure_runtime_environment(); warmup_ffmpeg_once(); Path('bin/_t').mkdir(exist_ok=True); fn = lambda i: run_subprocess_safe(['ffmpeg', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo', '-t', '0.2', f'bin/_t/t_{i}.wav'], text=True).returncode; res = list(ThreadPoolExecutor(max_workers=4).map(fn, range(8))); assert all(r == 0 for r in res), res; print('Parallel FFmpeg verification OK:', res)"
           Remove-Item -Recurse -Force bin\_t -ErrorAction SilentlyContinue
 
       - name: Build ThreadsStudioPro.exe & Assemble Portable Package
         shell: pwsh
+        env:
+          BUILD_REF: ${{ github.ref }}
+          BUILD_REF_NAME: ${{ github.ref_name }}
         run: |
+          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+          if ($env:BUILD_REF -like "refs/tags/v*" -and -not [string]::IsNullOrWhiteSpace($env:BUILD_REF_NAME)) {
+            $AppVersion = ($env:BUILD_REF_NAME -replace '^[vV]', '').Trim()
+          } else {
+            $initContent = Get-Content -LiteralPath "src\threadstudio\__init__.py" -Raw -Encoding UTF8
+            $verMatch = [regex]::Match($initContent, '__version__\s*=\s*["'']([^"'']+)["'']')
+            if (-not $verMatch.Success) {
+              throw "Failed to read __version__ from src\threadstudio\__init__.py"
+            }
+            $AppVersion = $verMatch.Groups[1].Value.Trim()
+          }
+          Write-Host "Building Threads Studio Pro v$AppVersion ..."
+
           $env:FLUENT_BLUE_QT_BINDING = "PyQt6"
           pyinstaller --noconfirm --clean ThreadsStudioPro.spec
-          Copy-Item -Path "assets" -Destination "dist\ThreadsStudioPro\assets" -Recurse -Force
-          New-Item -ItemType Directory -Force -Path "dist\ThreadsStudioPro\bin" | Out-Null
-          Copy-Item "bin\ffmpeg.exe" "dist\ThreadsStudioPro\bin\ffmpeg.exe" -Force
-          Copy-Item "bin\ffprobe.exe" "dist\ThreadsStudioPro\bin\ffprobe.exe" -Force
-          Copy-Item "HUONG_DAN_WINDOWS.txt" "dist\ThreadsStudioPro\HUONG_DAN_WINDOWS.txt" -Force
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller build failed (exit code: $LASTEXITCODE)" }
+
+          $DistApp = "dist\ThreadsStudioPro"
+          Copy-Item -Path "assets" -Destination "$DistApp\assets" -Recurse -Force
+          New-Item -ItemType Directory -Force -Path "$DistApp\bin" | Out-Null
+          Copy-Item "bin\ffmpeg.exe" "$DistApp\bin\ffmpeg.exe" -Force
+          Copy-Item "bin\ffprobe.exe" "$DistApp\bin\ffprobe.exe" -Force
+          Copy-Item "HUONG_DAN_WINDOWS.txt" "$DistApp\HUONG_DAN_WINDOWS.txt" -Force
 
           $ShortcutBat = @'
           @echo off
           setlocal
           set "APP_DIR=%~dp0"
-          if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
-          powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-ChildItem -Path '%APP_DIR%' -Recurse -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue; $ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $sc = $ws.CreateShortcut((Join-Path $desk 'Threads Studio Pro.lnk')); $sc.TargetPath = '%APP_DIR%\ThreadsStudioPro.exe'; $sc.WorkingDirectory = '%APP_DIR%'; $sc.IconLocation = '%APP_DIR%\ThreadsStudioPro.exe,0'; $sc.Save()"
+          powershell -NoProfile -ExecutionPolicy Bypass -Command "$appDir = $env:APP_DIR.TrimEnd('\'); if ($appDir -match '^[A-Za-z]:$') { $appDir += '\' }; Get-ChildItem -LiteralPath $appDir -Recurse -ErrorAction SilentlyContinue | Unblock-File -ErrorAction SilentlyContinue; $ws = New-Object -ComObject WScript.Shell; $desk = [Environment]::GetFolderPath('Desktop'); $sc = $ws.CreateShortcut((Join-Path $desk 'Threads Studio Pro.lnk')); $exe = Join-Path $appDir 'ThreadsStudioPro.exe'; $sc.TargetPath = $exe; $sc.WorkingDirectory = $appDir; $sc.IconLocation = ($exe + ',0'); $sc.Save()"
           echo Da mo khoa Windows SmartScreen va tao bieu tuong Threads Studio Pro ngoai Desktop!
           timeout /t 2 >nul
-          start "" "%APP_DIR%\ThreadsStudioPro.exe"
+          start "" "%~dp0ThreadsStudioPro.exe"
           '@
-          Set-Content -Path "dist\ThreadsStudioPro\1_Tao_Icon_Desktop_Va_Mo_App.bat" -Value ($ShortcutBat.Trim()) -Encoding ASCII
+          Set-Content -Path "$DistApp\1_Tao_Icon_Desktop_Va_Mo_App.bat" -Value ($ShortcutBat.Trim()) -Encoding ASCII
 
-          Compress-Archive -Path "dist\ThreadsStudioPro" -DestinationPath "dist\ThreadsStudioPro-Windows-x64-Portable.zip" -Force
+          $FullZip = "dist\ThreadsStudioPro-Windows-x64-Portable.zip"
+          if (Test-Path -LiteralPath $FullZip) { Remove-Item -LiteralPath $FullZip -Force }
+          Compress-Archive -Path $DistApp -DestinationPath $FullZip -Force
+
+          # 1. Assemble lightweight OTA staging folder (omitting bin\ffmpeg*, assets\sample_media\, user_data\, output\)
+          $OtaStageRoot = "dist\_ota_patch"
+          $OtaStageApp = Join-Path $OtaStageRoot "ThreadsStudioPro"
+          $OtaZip = "dist\ThreadsStudioPro-OTA-Patch-x64.zip"
+          if (Test-Path -LiteralPath $OtaStageRoot) { Remove-Item -LiteralPath $OtaStageRoot -Recurse -Force }
+          if (Test-Path -LiteralPath $OtaZip) { Remove-Item -LiteralPath $OtaZip -Force }
+
+          try {
+            New-Item -ItemType Directory -Force -Path $OtaStageApp | Out-Null
+            Copy-Item -LiteralPath (Join-Path $DistApp "ThreadsStudioPro.exe") -Destination (Join-Path $OtaStageApp "ThreadsStudioPro.exe") -Force
+            Copy-Item -LiteralPath (Join-Path $DistApp "_internal") -Destination (Join-Path $OtaStageApp "_internal") -Recurse -Force
+
+            $OtaAssetsDir = Join-Path $OtaStageApp "assets"
+            New-Item -ItemType Directory -Force -Path $OtaAssetsDir | Out-Null
+            if (Test-Path -LiteralPath (Join-Path $DistApp "assets\app_icon.ico")) {
+              Copy-Item -LiteralPath (Join-Path $DistApp "assets\app_icon.ico") -Destination (Join-Path $OtaAssetsDir "app_icon.ico") -Force
+            }
+            if (Test-Path -LiteralPath (Join-Path $DistApp "assets\app_icon.png")) {
+              Copy-Item -LiteralPath (Join-Path $DistApp "assets\app_icon.png") -Destination (Join-Path $OtaAssetsDir "app_icon.png") -Force
+            }
+            if (Test-Path -LiteralPath (Join-Path $DistApp "assets\mesale")) {
+              Copy-Item -LiteralPath (Join-Path $DistApp "assets\mesale") -Destination (Join-Path $OtaAssetsDir "mesale") -Recurse -Force
+            }
+
+            Copy-Item -LiteralPath (Join-Path $DistApp "HUONG_DAN_WINDOWS.txt") -Destination (Join-Path $OtaStageApp "HUONG_DAN_WINDOWS.txt") -Force
+            Copy-Item -LiteralPath (Join-Path $DistApp "1_Tao_Icon_Desktop_Va_Mo_App.bat") -Destination (Join-Path $OtaStageApp "1_Tao_Icon_Desktop_Va_Mo_App.bat") -Force
+
+            # 2. Compress OTA staging folder into OTA Patch ZIP
+            Compress-Archive -Path $OtaStageApp -DestinationPath $OtaZip -Force
+          } finally {
+            Remove-Item -LiteralPath $OtaStageRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          # 3. Compute exact SHA-256 hashes and byte sizes for both packages
+          $FullHash = (Get-FileHash -LiteralPath $FullZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $FullSize = [int64](Get-Item -LiteralPath $FullZip).Length
+          $OtaHash  = (Get-FileHash -LiteralPath $OtaZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $OtaSize  = [int64](Get-Item -LiteralPath $OtaZip).Length
+
+          # 4. Build changelog from recent git commit subjects since previous tag (fallback to Vietnamese highlights)
+          [string[]]$Changelog = @()
+          if (Get-Command git -ErrorAction SilentlyContinue) {
+            $prevEap = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            try {
+              $prevTagOut = @(& git describe --tags --abbrev=0 --exclude "v$AppVersion" 2>$null)
+              $prevTag = if ($LASTEXITCODE -eq 0 -and $prevTagOut.Count -gt 0) { "$($prevTagOut[0])".Trim() } else { "" }
+              if ([string]::IsNullOrWhiteSpace($prevTag)) {
+                $prevTagOut = @(& git describe --tags --abbrev=0 "HEAD~1" 2>$null)
+                $prevTag = if ($LASTEXITCODE -eq 0 -and $prevTagOut.Count -gt 0) { "$($prevTagOut[0])".Trim() } else { "" }
+              }
+              if (-not [string]::IsNullOrWhiteSpace($prevTag)) {
+                $rawCommits = & git -c core.quotepath=false log "$prevTag..HEAD" --no-merges --max-count=15 --pretty=format:%s 2>$null
+              } else {
+                $rawCommits = & git -c core.quotepath=false log -n 10 --no-merges --pretty=format:%s 2>$null
+              }
+              if ($LASTEXITCODE -eq 0 -and $rawCommits) {
+                $Changelog = @(
+                  $rawCommits |
+                    ForEach-Object { $_.Trim() } |
+                    Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+                    Select-Object -Unique
+                )
+              }
+            } catch {
+              $Changelog = @()
+            } finally {
+              $ErrorActionPreference = $prevEap
+            }
+          }
+          if ($Changelog.Count -eq 0) {
+            $Changelog = @(
+              "Hỗ trợ cập nhật OTA 1-click trực tiếp trong ứng dụng (tải gói vá nhẹ, giữ nguyên FFmpeg & kho media)",
+              "Cải thiện hiệu năng render, độ ổn định và trải nghiệm giao diện Threads Studio Pro",
+              "Sửa các lỗi nhỏ và tối ưu đóng gói bản Windows Portable x64"
+            )
+          }
+
+          # 5. Generate dist\update-manifest.json (UTF-8 without BOM)
+          $RepoSlug = if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_REPOSITORY)) { $env:GITHUB_REPOSITORY } else { "thichmmo/threadstudio" }
+          $Manifest = [ordered]@{
+            version          = $AppVersion
+            tag              = "v$AppVersion"
+            published_at     = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+            force_update     = $false
+            min_patch_from   = "2.2.0"
+            changelog        = [string[]]$Changelog
+            release_page_url = "https://github.com/$RepoSlug/releases/tag/v$AppVersion"
+            ota              = [ordered]@{
+              url        = "https://github.com/$RepoSlug/releases/download/v$AppVersion/ThreadsStudioPro-OTA-Patch-x64.zip"
+              sha256     = $OtaHash
+              size_bytes = $OtaSize
+            }
+            full             = [ordered]@{
+              url        = "https://github.com/$RepoSlug/releases/download/v$AppVersion/ThreadsStudioPro-Windows-x64-Portable.zip"
+              sha256     = $FullHash
+              size_bytes = $FullSize
+            }
+          }
+          $ManifestPath = Join-Path (Get-Location).Path "dist\update-manifest.json"
+          $ManifestJson = $Manifest | ConvertTo-Json -Depth 6
+          $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          [System.IO.File]::WriteAllText($ManifestPath, ($ManifestJson + "`n"), $Utf8NoBom)
+
+          $FullMB = [math]::Round($FullSize / 1MB, 2)
+          $OtaMB  = [math]::Round($OtaSize / 1MB, 2)
+          Write-Host "Full Portable ZIP : $FullZip ($FullMB MB / $FullSize bytes) | SHA-256: $FullHash"
+          Write-Host "OTA Patch ZIP     : $OtaZip ($OtaMB MB / $OtaSize bytes) | SHA-256: $OtaHash"
+          Write-Host "Update Manifest   : $ManifestPath"
 
       - name: Upload Windows Portable EXE Artifact
         uses: actions/upload-artifact@v4
         with:
           name: ThreadsStudioPro-Windows-x64-Portable
-          path: dist/ThreadsStudioPro-Windows-x64-Portable.zip
+          path: |
+            dist/ThreadsStudioPro-Windows-x64-Portable.zip
+            dist/ThreadsStudioPro-OTA-Patch-x64.zip
+            dist/update-manifest.json
           if-no-files-found: error
 
       - name: Publish GitHub Release (on version tag)
@@ -88,7 +228,11 @@ jobs:
           body: |
             ## 🧵 Threads Studio Pro — Bản Độc Lập Cho Máy Windows 10 / Windows 11 (x64)
 
-            ### ⚡ Cách dùng (Không cần cài Python, không cần cài FFmpeg):
+            ### 🚀 Cập nhật nhanh OTA 1-Click (Dành cho máy đã cài từ bản `v2.2.0+`):
+            - Mở **Threads Studio Pro** -> ứng dụng tự kiểm tra bản mới qua **`update-manifest.json`** và bấm **1-click cập nhật OTA**.
+            - Chỉ tải gói vá siêu nhẹ **`ThreadsStudioPro-OTA-Patch-x64.zip`** (~50–75 MB, kiểm tra chữ ký `SHA-256` tự động) — **giữ nguyên** `FFmpeg`, kho media mẫu, `user_data` và `output`, không cần tải lại toàn bộ gói Portable ~450 MB!
+
+            ### ⚡ Cài mới lần đầu (Không cần cài Python, không cần cài FFmpeg):
             1. Tải file **`ThreadsStudioPro-Windows-x64-Portable.zip`** ở mục **Assets** bên dưới về máy Windows.
             2. Nhấp chuột phải chọn **Extract All (Giải nén)** ra ổ `D:\` hoặc `Desktop`.
             3. Mở thư mục vừa giải nén:
@@ -96,9 +240,13 @@ jobs:
                - Hoặc nhấp đúp trực tiếp **`ThreadsStudioPro.exe`** để dùng ngay.
 
             ### ✨ Tính năng đã tích hợp sẵn trong bản này:
+            - **Cập nhật OTA 1-click** tự động tải & áp dụng gói vá nhẹ `ThreadsStudioPro-OTA-Patch-x64.zip` có xác thực `SHA-256`.
             - Chuẩn thời lượng video **~1 phút (`62s+`)** tối ưu giữ chân TikTok / Reels / Shorts.
             - **Banner Mê Sale Safe-Zone 2 dòng** (`Mê Sale: Săn Deal & Hoàn Lúa` + tự ẩn `2.5s` đầu né bot quét frame đầu) + màn hình iPhone Titanium CTA cuối video.
             - Đóng gói sẵn **`ffmpeg.exe` + `ffprobe.exe`** (hỗ trợ tự nhận GPU NVIDIA `h264_nvenc`), **29 giọng đọc AI** và **38 clip nền `9:16` + B-roll meme/chill + 21 nhạc/SFX**.
-          files: dist/ThreadsStudioPro-Windows-x64-Portable.zip
+          files: |
+            dist/ThreadsStudioPro-Windows-x64-Portable.zip
+            dist/ThreadsStudioPro-OTA-Patch-x64.zip
+            dist/update-manifest.json
           draft: false
           prerelease: false

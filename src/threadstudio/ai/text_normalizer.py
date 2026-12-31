@@ -3,15 +3,25 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 from pathlib import Path
 import re
+import time
+import urllib.error
 import urllib.request
 
 from ..core.models import SegmentItem
 
-# High-frequency Vietnamese Threads/TikTok slang & abbreviations
+logger = logging.getLogger("threadstudio")
+
+_VI_LOWER = "a-zàáảãạăắằẳẵặâấầẩẫậèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵđ"
+_VI_UPPER = "A-ZÀÁẢÃẠĂẮẰẲẴẶÂẤẦẨẪẬÈÉẺẼẸÊẾỀỂỄỆÌÍỈĨỊÒÓỎÕỌÔỐỒỔỖỘƠỚỜỞỠỢÙÚỦŨỤƯỨỪỬỮỰỲÝỶỸỴĐ"
+_VI_CHARS = _VI_LOWER + _VI_UPPER
+
+# High-frequency unambiguous Vietnamese Threads/TikTok slang & abbreviations
 _VI_TEENCODE_MAP: dict[str, str] = {
     "ko": "không",
+    "k0": "không",
     "k": "không",
     "kh": "không",
     "khum": "không",
@@ -26,7 +36,8 @@ _VI_TEENCODE_MAP: dict[str, str] = {
     "nnay": "như này",
     "ntn": "như thế nào",
     "trc": "trước",
-    "bh": "bây giờ",
+    "hqua": "hôm qua",
+    "hnay": "hôm nay",
     "h": "giờ",
     "mn": "mọi người",
     "mng": "mọi người",
@@ -48,7 +59,6 @@ _VI_TEENCODE_MAP: dict[str, str] = {
     "bth": "bình thường",
     "iu": "yêu",
     "thik": "thích",
-    "thik": "thích",
     "r": "rồi",
     "rùi": "rồi",
     "lun": "luôn",
@@ -65,11 +75,13 @@ _VI_TEENCODE_MAP: dict[str, str] = {
     "tq": "Trung Quốc",
     "ae": "anh em",
     "ce": "chị em",
+    "nt": "nhắn tin",
     "ib": "nhắn tin",
     "cmt": "bình luận",
-    "rep": "trả lời",
     "acc": "tài khoản",
     "ad": "admin",
+    "đb": "đặc biệt",
+    "vd": "ví dụ",
     "đhs": "chẳng hiểu sao",
     "vcl": "vãi chưởng",
     "vl": "vãi luôn",
@@ -79,18 +91,36 @@ _VI_TEENCODE_MAP: dict[str, str] = {
     "j": "gì",
     "gi": "gì",
     "bik": "biết",
-    "bit": "biết",
     "chx": "chưa",
-    "ms": "mới",
     "lm": "làm",
     "ns": "nói",
-    "nv": "như vậy",
     "kb": "kết bạn",
 }
 
+# Single-letter tokens must never expand when uppercase ("Gen Z", "size M", "Vitamin B", "K-pop", "T-shirt"),
+# hyphen/slash/dot-adjacent, or immediately preceded by classifier words.
+_SINGLE_LETTER_TEENCODE = frozenset({"k", "h", "t", "m", "b", "v", "z", "r", "j"})
+_LOWERCASE_ONLY_TEENCODE = frozenset({"ad", "gd", "gi"})
+_SINGLE_LETTER_BLOCK_PREV = frozenset({
+    "gen", "size", "vitamin", "nhóm", "hạng", "lớp", "loại", "cỡ", "mục", "phần",
+    "câu", "bài", "chữ", "từ", "điểm", "cấp", "bậc", "nhánh", "loạt", "mẫu", "mã",
+})
+
 _URL_RE = re.compile(r"https?://\S+|www\.\S+", re.IGNORECASE)
-_EMOTICON_RE = re.compile(r"[:=;8][\-^']?[)DdpP(\[\]/\\|3]+|\)+|=\)+|:\(+|<3+")
-_REPEAT_CHAR_RE = re.compile(r"([a-zA-Zà-ỹÀ-Ỹ])\1{2,}")
+# Match only genuine text emoticons; NEVER match bare `)`, times (`10:30`), dates (`8/3`, `8-3`),
+# years (`1983`), currency (`83k`), or durations/scores (`8p`, `8d`).
+_EMOTICON_RE = re.compile(
+    r"(?<!\w)(?:[:;=][\-^']?[)DdpP(\[\]|]+|=[)D]+|:\(+|<3+|[:=]3(?!\d))(?![\w/\\])"
+    r"|[:;=]\){2,}"
+    r"|:\({2,}"
+    r"|\){3,}"
+)
+_LAUGH_EMOTICON_RE = re.compile(r"(?:[:;=][\-^']?[)D]+|\){3,})$")
+# Only collapse 3+ repeated lowercase Vietnamese/Latin letters (preserve uppercase acronyms like AAA, III)
+_REPEAT_CHAR_RE = re.compile(rf"([{_VI_LOWER}])\1{{2,}}")
+_TOKEN_RE = re.compile(rf"\b[0-9{_VI_CHARS}]+\b")
+_PREV_WORD_RE = re.compile(rf"([{_VI_CHARS}]+)$")
+_SANITIZE_RE = re.compile(rf"[^0-9{_VI_CHARS}\s,.!?;:'\"“”\-/()$%\[\]]")
 _MULTISPACE_RE = re.compile(r"\s+")
 
 
@@ -99,12 +129,18 @@ def normalize_teencode_offline(text: str, *, allow_emotion_tags: bool = False) -
     if not text:
         return ""
     cleaned = _URL_RE.sub("", text)
-    if allow_emotion_tags and re.search(r"=?\){3,}|haha|hihi|kaka", cleaned, re.IGNORECASE):
-        cleaned = _EMOTICON_RE.sub(" [cười] ", cleaned)
+    if allow_emotion_tags:
+        def _sub_emoticon(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            if _LAUGH_EMOTICON_RE.search(tok):
+                return " [cười] "
+            return " "
+
+        cleaned = _EMOTICON_RE.sub(_sub_emoticon, cleaned)
     else:
         cleaned = _EMOTICON_RE.sub(" ", cleaned)
 
-    # Collapse elongated endings like "điiiii" -> "đi"
+    # Collapse elongated lowercase endings like "điiiii" -> "đi" (without breaking "AAA" / "III")
     cleaned = _REPEAT_CHAR_RE.sub(r"\1", cleaned)
 
     # Expand percentages & Vietnamese currency shorthand ("15%" -> "15 phần trăm", "200k" / "trăm k" -> "nghìn")
@@ -112,19 +148,36 @@ def normalize_teencode_offline(text: str, *, allow_emotion_tags: bool = False) -
     cleaned = re.sub(r"\b(\d+(?:[.,]\d+)?)\s*[kK]\b", r"\1 nghìn", cleaned)
     cleaned = re.sub(r"\b(chục|trăm)\s+[kK]\b", r"\1 nghìn", cleaned, flags=re.IGNORECASE)
 
-    # Replace whole tokens preserving punctuation
+    # Replace whole tokens preserving punctuation and protecting uppercase/hyphenated acronyms
     def _replace_word(match: re.Match[str]) -> str:
         word = match.group(0)
         low = word.lower()
-        if low in _VI_TEENCODE_MAP:
-            repl = _VI_TEENCODE_MAP[low]
-            if word[0].isupper() and repl:
-                return repl[0].upper() + repl[1:]
-            return repl
-        return word
+        if low not in _VI_TEENCODE_MAP:
+            return word
 
-    cleaned = re.sub(r"\b[a-zA-Z0-9à-ỹÀ-ỸđĐ]+\b", _replace_word, cleaned)
-    cleaned = re.sub(r"[^\w\s,.!?;:'\"“”\-()\[\]à-ỹÀ-ỸđĐ]", " ", cleaned)
+        start, end = match.start(), match.end()
+        prev_ch = cleaned[start - 1] if start > 0 else ""
+        next_ch = cleaned[end] if end < len(cleaned) else ""
+
+        if low in _SINGLE_LETTER_TEENCODE:
+            if word != low:
+                return word
+            if prev_ch in "-/." or next_ch in "-/.":
+                return word
+            before = cleaned[:start].rstrip()
+            pm = _PREV_WORD_RE.search(before)
+            if pm and pm.group(1).lower() in _SINGLE_LETTER_BLOCK_PREV:
+                return word
+        elif low in _LOWERCASE_ONLY_TEENCODE and word.isupper():
+            return word
+
+        repl = _VI_TEENCODE_MAP[low]
+        if word[0].isupper() and repl:
+            return repl[0].upper() + repl[1:]
+        return repl
+
+    cleaned = _TOKEN_RE.sub(_replace_word, cleaned)
+    cleaned = _SANITIZE_RE.sub(" ", cleaned)
     cleaned = _MULTISPACE_RE.sub(" ", cleaned).strip()
     if cleaned and cleaned[-1] not in ".!?":
         cleaned += "."
@@ -161,14 +214,34 @@ def normalize_segments_batch(
             include_emotion_cues=include_emotion_cues,
         )
         for seg in normalizable:
-            if seg.seg_id in gemini_map and gemini_map[seg.seg_id].strip():
-                seg.spoken_text = gemini_map[seg.seg_id].strip()
+            val = gemini_map.get(seg.seg_id)
+            if isinstance(val, str) and val.strip():
+                seg.spoken_text = val.strip()
                 offline_map[seg.seg_id] = seg.spoken_text
-    except Exception:
+    except Exception as exc:
         # Offline normalization is already populated on every segment
-        pass
+        logger.warning("Gemini batch normalization failed, using offline fallback: %s", exc)
 
     return offline_map
+
+
+def _sniff_image_mime(data: bytes, path: Path) -> str | None:
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    ext = path.suffix.lower()
+    return {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+    }.get(ext)
 
 
 def _call_gemini_batch(
@@ -178,7 +251,7 @@ def _call_gemini_batch(
     model: str,
     include_emotion_cues: bool,
 ) -> dict[str, str]:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     emotion_rule = (
         "Nếu câu có tiếng cười lớn (=))), haha) có thể chèn [cười], thở dài chèn [thở dài]."
         if include_emotion_cues
@@ -202,31 +275,89 @@ def _call_gemini_batch(
     for seg in segments[:2]:
         for img_path_str in seg.image_locals[:1]:
             p = Path(img_path_str)
-            if p.exists() and p.stat().st_size < 3_500_000:
-                mime = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
-                b64 = base64.b64encode(p.read_bytes()).decode("ascii")
-                parts.append({"text": f"Ảnh đính kèm của đoạn {seg.seg_id}:"})
-                parts.append({"inline_data": {"mime_type": mime, "data": b64}})
+            try:
+                if not p.is_file() or p.stat().st_size >= 3_500_000:
+                    continue
+                img_bytes = p.read_bytes()
+            except OSError:
+                continue
+            mime = _sniff_image_mime(img_bytes, p)
+            if not mime:
+                continue
+            b64 = base64.b64encode(img_bytes).decode("ascii")
+            parts.append({"text": f"Ảnh đính kèm của đoạn {seg.seg_id}:"})
+            parts.append({"inline_data": {"mime_type": mime, "data": b64}})
 
     body = {
         "contents": [{"parts": parts}],
         "generationConfig": {
             "temperature": 0.2,
             "responseMimeType": "application/json",
+            "thinkingConfig": {"thinkingBudget": 0},
         },
     }
     req = urllib.request.Request(
         url,
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=35) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
 
-    cand_text = raw["candidates"][0]["content"]["parts"][0]["text"]
+    retry_delays = (1.5, 3.5)
+    raw: dict | None = None
+    last_exc: Exception | None = None
+    for attempt in range(len(retry_delays) + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=35) as resp:
+                raw = json.loads(resp.read().decode("utf-8"))
+            break
+        except urllib.error.HTTPError as exc:
+            last_exc = exc
+            if exc.code in (429, 503) and attempt < len(retry_delays):
+                delay = retry_delays[attempt]
+                logger.warning("Gemini API HTTP %s (attempt %d), retrying in %.1fs...", exc.code, attempt + 1, delay)
+                time.sleep(delay)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            if attempt < len(retry_delays):
+                delay = retry_delays[attempt]
+                logger.warning("Gemini API transient error (%s), retrying in %.1fs...", exc, delay)
+                time.sleep(delay)
+                continue
+            raise
+
+    if raw is None:
+        assert last_exc is not None
+        raise last_exc
+
+    candidates = raw.get("candidates") or []
+    if not candidates or not isinstance(candidates[0], dict):
+        return {}
+    resp_parts = ((candidates[0].get("content") or {}).get("parts") or [])
+    text_chunks: list[str] = []
+    for part in resp_parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("thought") is True:
+            continue
+        txt = part.get("text")
+        if isinstance(txt, str) and txt.strip():
+            text_chunks.append(txt)
+
+    cand_text = "\n".join(text_chunks).strip()
+    if not cand_text:
+        return {}
+    if cand_text.startswith("```"):
+        cand_text = re.sub(r"^```(?:json)?\s*", "", cand_text, flags=re.IGNORECASE)
+        cand_text = re.sub(r"\s*```$", "", cand_text).strip()
+
     parsed = json.loads(cand_text)
     if isinstance(parsed, dict):
-        return {str(k): str(v) for k, v in parsed.items()}
+        return {str(k): v.strip() for k, v in parsed.items() if isinstance(v, str) and v.strip()}
     return {}
 

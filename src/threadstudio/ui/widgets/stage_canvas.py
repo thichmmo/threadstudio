@@ -5,8 +5,6 @@ and the Secondary B-roll Video region, with zero hardcoded stylesheets.
 """
 from __future__ import annotations
 
-import math
-
 from fluent_blue import ThemeManager
 from fluent_blue.compatibility.qt import (
     QBrush,
@@ -29,6 +27,7 @@ from fluent_blue.compatibility.qt import (
 from fluent_blue.components.base import ThemedMixin
 
 from ...core.models import LayoutConfig, SegmentItem
+from ...core.platform_utils import QT_RENDER_LOCK
 from ...render.card_renderer import render_threads_card_qimage
 from ...render.mesale_renderer import render_mesale_banner_qimage
 
@@ -58,6 +57,8 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
         )
         self._card_cache: QImage | None = None
         self._banner_cache: QImage | None = None
+        self._scaled_card_cache: dict[tuple[int, int, int], QImage] = {}
+        self._scaled_banner_cache: dict[tuple[int, int, int], QImage] = {}
         self._selected_layer: str = "card"
         self._dragging_layer: str | None = None
         self._drag_offset = QPointF(0.0, 0.0)
@@ -69,42 +70,79 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
         self.bind_theme()
         self._rebuild_card_image()
 
+    def is_dragging(self) -> bool:
+        return self._dragging_layer is not None
+
     def refresh_theme(self) -> None:
         self.update()
 
+    def _clear_scaled_cache(self) -> None:
+        self._scaled_card_cache.clear()
+        self._scaled_banner_cache.clear()
+
+    @staticmethod
+    def _get_scaled_image(
+        cache: dict[tuple[int, int, int], QImage],
+        img: QImage,
+        target_w: int,
+        target_h: int,
+    ) -> QImage:
+        key = (id(img), target_w, target_h)
+        cached = cache.get(key)
+        if cached is not None:
+            return cached
+        if len(cache) >= 4:
+            cache.clear()
+        scaled = img.scaled(
+            target_w,
+            target_h,
+            Qt.AspectRatioMode.IgnoreAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        cache[key] = scaled
+        return scaled
+
     def set_layout_config(self, cfg: LayoutConfig) -> None:
         self._layout_cfg = cfg
+        self._clear_scaled_cache()
         self._rebuild_card_image()
         self.update()
 
-    def set_preview_segment(self, seg: SegmentItem) -> None:
+    def set_preview_segment(self, seg: SegmentItem, *, refresh: bool = True) -> None:
         self._segment = seg
-        self._rebuild_card_image()
-        self.update()
+        if refresh:
+            self._rebuild_card_image()
+            self.update()
 
     def refresh_card(self) -> None:
         self._rebuild_card_image()
         self.update()
 
-    def export_snapshot(self, out_png: str) -> None:
+    def export_snapshot(self, out_png: str | object) -> None:
         stage_img = QImage(540, 960, QImage.Format.Format_ARGB32_Premultiplied)
+        stage_img.fill(Qt.GlobalColor.transparent)
         painter = QPainter(stage_img)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
-        self._paint_stage_contents(painter, QRectF(0, 0, 540, 960), draw_handles=False)
-        painter.end()
-        stage_img.save(out_png, "PNG")
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            self._paint_stage_contents(painter, QRectF(0, 0, 540, 960), draw_handles=False, dpr=1.0)
+        finally:
+            painter.end()
+        if not stage_img.save(str(out_png), "PNG"):
+            raise OSError(f"Failed to save stage snapshot: {out_png}")
 
     def _rebuild_card_image(self) -> None:
-        self._card_cache = render_threads_card_qimage(self._segment, self._layout_cfg, base_width=920)
-        if self._layout_cfg.mesale_banner_enabled:
-            self._banner_cache = render_mesale_banner_qimage(
-                self._layout_cfg,
-                shimmer_phase=0.46 if self._layout_cfg.mesale_banner_shimmer else -1.0,
-                with_shadow=True,
-            )
-        else:
-            self._banner_cache = None
+        self._clear_scaled_cache()
+        with QT_RENDER_LOCK:
+            self._card_cache = render_threads_card_qimage(self._segment, self._layout_cfg, base_width=920)
+            if self._layout_cfg.mesale_banner_enabled:
+                self._banner_cache = render_mesale_banner_qimage(
+                    self._layout_cfg,
+                    shimmer_phase=0.46 if self._layout_cfg.mesale_banner_shimmer else -1.0,
+                    with_shadow=True,
+                )
+            else:
+                self._banner_cache = None
 
     def _stage_rect(self) -> QRectF:
         pad = float(ThemeManager.spacing(2))
@@ -123,7 +161,9 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
     def _card_rect_in_stage(self, stage: QRectF) -> QRectF:
         if self._card_cache is None or self._card_cache.width() == 0:
             return QRectF()
-        rel_w = (880.0 / 1080.0) * (self._layout_cfg.card_scale_pct / 100.0)
+        # Match FFmpeg compositor card width clamp: max(240, min(1056, round(880 * scale/100)))
+        clamped_px = max(240.0, min(1056.0, 880.0 * (self._layout_cfg.card_scale_pct / 100.0)))
+        rel_w = clamped_px / 1080.0
         draw_w = stage.width() * rel_w
         aspect = self._card_cache.height() / float(self._card_cache.width())
         draw_h = draw_w * aspect
@@ -151,20 +191,34 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
 
     def paintEvent(self, _event: QPaintEvent) -> None:  # noqa: N802
         painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
 
-        # Outer studio backdrop using semantic token
-        well_rect = QRectF(0, 0, self.width(), self.height())
-        well_path = QPainterPath()
-        well_path.addRoundedRect(well_rect, float(ThemeManager.radius("lg")), float(ThemeManager.radius("lg")))
-        painter.fillPath(well_path, ThemeManager.qcolor("surface-secondary"))
+            # Outer studio backdrop using semantic token
+            well_rect = QRectF(0, 0, self.width(), self.height())
+            well_path = QPainterPath()
+            well_path.addRoundedRect(well_rect, float(ThemeManager.radius("lg")), float(ThemeManager.radius("lg")))
+            painter.fillPath(well_path, ThemeManager.qcolor("surface-secondary"))
 
-        stage = self._stage_rect()
-        self._paint_stage_contents(painter, stage, draw_handles=True)
-        painter.end()
+            stage = self._stage_rect()
+            self._paint_stage_contents(
+                painter,
+                stage,
+                draw_handles=True,
+                dpr=max(1.0, float(self.devicePixelRatioF())),
+            )
+        finally:
+            painter.end()
 
-    def _paint_stage_contents(self, painter: QPainter, stage: QRectF, *, draw_handles: bool) -> None:
+    def _paint_stage_contents(
+        self,
+        painter: QPainter,
+        stage: QRectF,
+        *,
+        draw_handles: bool,
+        dpr: float = 1.0,
+    ) -> None:
         r = float(ThemeManager.radius("md"))
         clip = QPainterPath()
         clip.addRoundedRect(stage, r, r)
@@ -197,32 +251,22 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
                 "VIDEO PHỤ BO GÓC (ĐỔI CẢNH LIÊN TỤC)\nKéo thả · Lăn chuột đổi cỡ",
             )
 
-        dpr = max(1.0, self.devicePixelRatioF())
+        eff_dpr = max(1.0, float(dpr))
 
-        # 3. Rendered Threads Card (smooth-scaled to exact physical target pixels for crisp text)
+        # 3. Rendered Threads Card (cached smooth-scaled to exact physical target pixels for crisp text)
         if self._card_cache is not None:
             card_r = self._card_rect_in_stage(stage)
-            tw = max(1, int(round(card_r.width() * dpr)))
-            th = max(1, int(round(card_r.height() * dpr)))
-            sharp = self._card_cache.scaled(
-                tw,
-                th,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+            tw = max(1, int(round(card_r.width() * eff_dpr)))
+            th = max(1, int(round(card_r.height() * eff_dpr)))
+            sharp = self._get_scaled_image(self._scaled_card_cache, self._card_cache, tw, th)
             painter.drawImage(card_r, sharp)
 
         # 4. Safe-Zone Mê Sale Bottom CTA Banner (Kiểu Fix 1, 2-line clean)
         if self._layout_cfg.mesale_banner_enabled and self._banner_cache is not None:
             ban_r = self._banner_rect_in_stage(stage)
-            bw = max(1, int(round(ban_r.width() * dpr)))
-            bh = max(1, int(round(ban_r.height() * dpr)))
-            sharp_ban = self._banner_cache.scaled(
-                bw,
-                bh,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+            bw = max(1, int(round(ban_r.width() * eff_dpr)))
+            bh = max(1, int(round(ban_r.height() * eff_dpr)))
+            sharp_ban = self._get_scaled_image(self._scaled_banner_cache, self._banner_cache, bw, bh)
             painter.drawImage(ban_r, sharp_ban)
 
         # 5. Optional TikTok UI Danger/Safe-Zone Guide Overlay
@@ -319,6 +363,7 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:
+            super().mousePressEvent(event)
             return
         pos = event.position()
         stage = self._stage_rect()
@@ -377,33 +422,69 @@ class InteractiveStageCanvas(ThemedMixin, QWidget):
         else:
             self.setCursor(Qt.CursorShape.ArrowCursor)
 
-    def mouseReleaseEvent(self, _event: QMouseEvent) -> None:  # noqa: N802
-        self._dragging_layer = None
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._dragging_layer = None
+        super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802
         delta = event.angleDelta().y()
         if delta == 0:
             return
-        step = 3.0 if delta > 0 else -3.0
         pos = event.position()
         stage = self._stage_rect()
-        if self._layout_cfg.mesale_banner_enabled and self._banner_rect_in_stage(stage).contains(pos):
+        if not stage.contains(pos):
+            return
+
+        step = 3.0 if delta > 0 else -3.0
+        ban_r = self._banner_rect_in_stage(stage)
+        card_r = self._card_rect_in_stage(stage)
+        sub_r = self._sub_rect_in_stage(stage) if self._layout_cfg.sub_enabled else QRectF()
+
+        # Match paint & click Z-order: banner (top) -> card (middle) -> sub (bottom)
+        if self._layout_cfg.mesale_banner_enabled and ban_r.contains(pos):
+            target = "banner"
+        elif card_r.contains(pos):
+            target = "card"
+        elif self._layout_cfg.sub_enabled and sub_r.contains(pos):
+            target = "sub"
+        elif self._selected_layer == "banner" and self._layout_cfg.mesale_banner_enabled:
+            target = "banner"
+        elif self._selected_layer == "sub" and self._layout_cfg.sub_enabled:
+            target = "sub"
+        else:
+            target = "card"
+
+        if target == "banner":
             self._selected_layer = "banner"
             self._layout_cfg.mesale_banner_w_pct = round(
                 max(55.0, min(94.0, self._layout_cfg.mesale_banner_w_pct + step)), 1
             )
             self._rebuild_card_image()
             self.layer_selected.emit("banner")
-        elif self._layout_cfg.sub_enabled and self._sub_rect_in_stage(stage).contains(pos):
-            self._selected_layer = "sub"
-            self._layout_cfg.sub_w_pct = round(max(25.0, min(100.0, self._layout_cfg.sub_w_pct + step)), 1)
-            self._layout_cfg.sub_h_pct = round(max(12.0, min(65.0, self._layout_cfg.sub_h_pct + step * 0.5)), 1)
-            self.layer_selected.emit("sub")
-        else:
+        elif target == "card":
             self._selected_layer = "card"
+            # Match FFmpeg 1056px max width clamp (1056 / 880 = 120.0%) and spinner min (50.0%)
             self._layout_cfg.card_scale_pct = round(
-                max(55.0, min(122.0, self._layout_cfg.card_scale_pct + step)), 1
+                max(50.0, min(120.0, self._layout_cfg.card_scale_pct + step)), 1
             )
             self.layer_selected.emit("card")
+        else:
+            self._selected_layer = "sub"
+            cur_w = max(1.0, float(self._layout_cfg.sub_w_pct))
+            cur_h = max(1.0, float(self._layout_cfg.sub_h_pct))
+            min_scale = max(25.0 / cur_w, 12.0 / cur_h)
+            max_scale = min(100.0 / cur_w, 65.0 / cur_h)
+            if min_scale <= max_scale:
+                desired_scale = (cur_w + step) / cur_w
+                scale = max(min_scale, min(max_scale, desired_scale))
+                self._layout_cfg.sub_w_pct = round(max(25.0, min(100.0, cur_w * scale)), 1)
+                self._layout_cfg.sub_h_pct = round(max(12.0, min(65.0, cur_h * scale)), 1)
+            else:
+                self._layout_cfg.sub_w_pct = round(max(25.0, min(100.0, cur_w)), 1)
+                self._layout_cfg.sub_h_pct = round(max(12.0, min(65.0, cur_h)), 1)
+            self.layer_selected.emit("sub")
+
+        event.accept()
         self.layout_edited.emit()
         self.update()

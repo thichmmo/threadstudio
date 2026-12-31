@@ -6,24 +6,11 @@ from pathlib import Path
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 
 os.environ.setdefault("FLUENT_BLUE_QT_BINDING", "PyQt6")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-
-from fluent_blue.compatibility.qt import (  # noqa: E402
-    QColor,
-    QFont,
-    QGuiApplication,
-    QImage,
-    QLinearGradient,
-    QPainter,
-    QPainterPath,
-    QPen,
-    QPointF,
-    QRectF,
-    Qt,
-)
 
 ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_APP = Path.home() / "Desktop" / "Threads Studio Pro.app"
@@ -32,6 +19,20 @@ ICON_PNG = ROOT / "assets" / "app_icon.png"
 
 def render_app_icon_png(dest_png: Path) -> None:
     """Render a sleek 1024x1024 macOS squircle icon for Threads Studio Pro."""
+    from fluent_blue.compatibility.qt import (
+        QColor,
+        QFont,
+        QGuiApplication,
+        QImage,
+        QLinearGradient,
+        QPainter,
+        QPainterPath,
+        QPen,
+        QPointF,
+        QRectF,
+        Qt,
+    )
+
     _app = QGuiApplication.instance() or QGuiApplication([])
     size = 1024
     img = QImage(size, size, QImage.Format.Format_ARGB32_Premultiplied)
@@ -206,6 +207,17 @@ exec "{venv_python}" "{ROOT / 'run_studio.py'}" >> "{log_file}" 2>&1
     return DESKTOP_APP
 
 
-if __name__ == "__main__":
+def main() -> None:
+    if sys.platform != "darwin":
+        print(
+            "install_desktop_app.py is macOS-only (.app bundle creation requires macOS tools).\n"
+            "On Windows, please run 1_Cai_Dat_Windows.bat to install and create the Desktop shortcut.",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
     out = create_desktop_app()
     print(f"Created Desktop app: {out}")
+
+
+if __name__ == "__main__":
+    main()

@@ -20,7 +20,9 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import sys
 import urllib.parse
 import urllib.request
 
@@ -32,7 +34,32 @@ UA = (
 )
 
 
+def _validate_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Blocked non-HTTP(S) URL: {url!r}")
+    return url
+
+
+def _redact_secrets(text: str) -> str:
+    return re.sub(r"(?i)([?&]key=)[^&\s\"']+", r"\1***", text)
+
+
+def _resolve_ffmpeg() -> str:
+    for candidate in (ROOT / "bin" / "ffmpeg.exe", ROOT / "bin" / "ffmpeg"):
+        if candidate.is_file():
+            return str(candidate)
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    raise FileNotFoundError(
+        f"FFmpeg not found in {ROOT / 'bin'} or system PATH. "
+        "Please install FFmpeg or run 1_Cai_Dat_Windows.bat."
+    )
+
+
 def _fetch_html(url: str, headers: dict[str, str] | None = None) -> str:
+    _validate_http_url(url)
     hdrs = {"User-Agent": UA}
     if headers:
         hdrs.update(headers)
@@ -50,6 +77,7 @@ def _download_file(url: str, dest: Path, referer: str = "https://mixkit.co/") ->
     if dest.exists() and dest.stat().st_size > 4096:
         return True
     try:
+        _validate_http_url(url)
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": referer})
         with urllib.request.urlopen(req, timeout=35) as resp:
             data = resp.read()
@@ -58,15 +86,20 @@ def _download_file(url: str, dest: Path, referer: str = "https://mixkit.co/") ->
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_bytes(data)
         return True
-    except Exception:
+    except Exception as exc:
+        print(
+            f"[Download] Failed {_redact_secrets(url)}: {_redact_secrets(str(exc))}",
+            file=sys.stderr,
+        )
         return False
 
 
 def _transcode_bg_9x16(raw_path: Path, dest: Path, max_sec: int = 12) -> bool:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = _resolve_ffmpeg()
     res = subprocess.run(
         [
-            "ffmpeg", "-y", "-i", str(raw_path),
+            ffmpeg_bin, "-y", "-i", str(raw_path),
             "-vf", "fps=24,scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,format=yuv420p",
             "-an", "-t", str(max_sec), "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
             str(dest),
@@ -79,10 +112,11 @@ def _transcode_bg_9x16(raw_path: Path, dest: Path, max_sec: int = 12) -> bool:
 
 def _transcode_sub_clip(raw_path: Path, dest: Path, loop_small: bool = False, max_sec: float = 6.0) -> bool:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg_bin = _resolve_ffmpeg()
     loop_args = ["-stream_loop", "3"] if loop_small else []
     res = subprocess.run(
         [
-            "ffmpeg", "-y", *loop_args, "-i", str(raw_path),
+            ffmpeg_bin, "-y", *loop_args, "-i", str(raw_path),
             "-t", f"{max_sec:.1f}",
             "-vf", "fps=24,scale='min(720,trunc(iw/2)*2)':-2,setsar=1,format=yuv420p",
             "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
@@ -159,8 +193,8 @@ def download_starter_media_pack(media_root: Path | None = None, *, mega: bool = 
                 ext = Path(u.split("?")[0]).suffix or ".mp3"
                 if _download_file(u, target / "sfx" / f"{prefix}_{idx:02d}{ext}"):
                     counts["sfx"] += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Mixkit SFX] Skip '{cat}': {exc}", file=sys.stderr)
 
     # 2. Viral Meme SFX
     for q, name in (
@@ -175,8 +209,8 @@ def download_starter_media_pack(media_root: Path | None = None, *, mega: bool = 
             m = re.search(r"play\('(/media/sounds/[^']+\.mp3)'", html)
             if m and _download_file("https://www.myinstants.com" + m.group(1), target / "sfx" / f"{name}.mp3"):
                 counts["sfx"] += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[MyInstants] Skip '{q}': {exc}", file=sys.stderr)
 
     # 3. Royalty-free BGM (Lofi / Night Storytelling / Upbeat / Acoustic)
     bgm_specs = [
@@ -191,8 +225,8 @@ def download_starter_media_pack(media_root: Path | None = None, *, mega: bool = 
             for idx, u in enumerate(urls[:lim], start=1):
                 if _download_file(u, target / "bgm" / f"{prefix}_{idx:02d}.mp3"):
                     counts["bgm"] += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Mixkit BGM] Skip '{genre}': {exc}", file=sys.stderr)
 
     # 4. Parallel worker tasks for video assets (9:16 Backgrounds + Meme/Lifestyle Sub-Videos)
     bg_specs = MEGA_BG_MIXKIT if mega else STARTER_BG_MIXKIT
@@ -212,11 +246,13 @@ def download_starter_media_pack(media_root: Path | None = None, *, mega: bool = 
                     done += 1
                     continue
                 raw_tmp = target / "bg_grid" / f"_{prefix}_{idx:02d}_raw.mp4"
-                if _download_file(u, raw_tmp) and _transcode_bg_9x16(raw_tmp, dest, max_sec=12):
-                    done += 1
-                raw_tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+                try:
+                    if _download_file(u, raw_tmp) and _transcode_bg_9x16(raw_tmp, dest, max_sec=12):
+                        done += 1
+                finally:
+                    raw_tmp.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"[Mixkit BG] Skip '{slug}': {exc}", file=sys.stderr)
         return done
 
     def _job_mixkit_sub(slug: str, prefix: str, lim: int) -> int:
@@ -232,11 +268,13 @@ def download_starter_media_pack(media_root: Path | None = None, *, mega: bool = 
                     done += 1
                     continue
                 raw_tmp = target / "sub_videos" / f"_{prefix}_{idx:02d}_raw.mp4"
-                if _download_file(u, raw_tmp) and _transcode_sub_clip(raw_tmp, dest, loop_small=False, max_sec=6.5):
-                    done += 1
-                raw_tmp.unlink(missing_ok=True)
-        except Exception:
-            pass
+                try:
+                    if _download_file(u, raw_tmp) and _transcode_sub_clip(raw_tmp, dest, loop_small=False, max_sec=6.5):
+                        done += 1
+                finally:
+                    raw_tmp.unlink(missing_ok=True)
+        except Exception as exc:
+            print(f"[Mixkit Sub] Skip '{slug}': {exc}", file=sys.stderr)
         return done
 
     def _job_tenor_meme(q: str, name: str) -> int:
@@ -248,13 +286,14 @@ def download_starter_media_pack(media_root: Path | None = None, *, mega: bool = 
             mp4s = list(dict.fromkeys(re.findall(r"https://(?:media\d*|c)\.tenor\.com/[^\"'\s>]+?\.mp4", html)))
             if mp4s:
                 tmp_mp4 = target / "sub_videos" / f"_{name}_raw.mp4"
-                if _download_file(mp4s[0], tmp_mp4, referer="https://tenor.com/"):
-                    ok = _transcode_sub_clip(tmp_mp4, dest, loop_small=True, max_sec=5.5)
+                try:
+                    if _download_file(mp4s[0], tmp_mp4, referer="https://tenor.com/"):
+                        if _transcode_sub_clip(tmp_mp4, dest, loop_small=True, max_sec=5.5):
+                            return 1
+                finally:
                     tmp_mp4.unlink(missing_ok=True)
-                    if ok:
-                        return 1
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[Tenor] Skip '{q}': {exc}", file=sys.stderr)
         return 0
 
     with ThreadPoolExecutor(max_workers=6) as pool:
@@ -291,7 +330,7 @@ def download_from_pexels(
         try:
             payload = _fetch_json(url, headers={"Authorization": api_key})
         except Exception as exc:
-            print(f"[Pexels] Skip '{q}': {exc}")
+            print(f"[Pexels] Skip '{q}': {_redact_secrets(str(exc))}", file=sys.stderr)
             continue
 
         for idx, vid in enumerate(payload.get("videos", []), start=1):
@@ -306,15 +345,17 @@ def download_from_pexels(
                 saved += 1
                 continue
             raw_tmp = target_dir / f"_tmp_pexels_{vid.get('id', idx)}.mp4"
-            if _download_file(files[0]["link"], raw_tmp, referer="https://www.pexels.com/"):
-                ok = (
-                    _transcode_bg_9x16(raw_tmp, dest, max_sec=14)
-                    if as_background_9x16
-                    else _transcode_sub_clip(raw_tmp, dest, loop_small=False, max_sec=6.5)
-                )
+            try:
+                if _download_file(files[0]["link"], raw_tmp, referer="https://www.pexels.com/"):
+                    ok = (
+                        _transcode_bg_9x16(raw_tmp, dest, max_sec=14)
+                        if as_background_9x16
+                        else _transcode_sub_clip(raw_tmp, dest, loop_small=False, max_sec=6.5)
+                    )
+                    if ok:
+                        saved += 1
+            finally:
                 raw_tmp.unlink(missing_ok=True)
-                if ok:
-                    saved += 1
     return saved
 
 
@@ -336,7 +377,7 @@ def download_from_pixabay(
         try:
             payload = _fetch_json(url)
         except Exception as exc:
-            print(f"[Pixabay] Skip '{q}': {exc}")
+            print(f"[Pixabay] Skip '{q}': {_redact_secrets(str(exc))}", file=sys.stderr)
             continue
 
         for idx, hit in enumerate(payload.get("hits", [])[:per_query], start=1):
@@ -349,15 +390,17 @@ def download_from_pixabay(
                 saved += 1
                 continue
             raw_tmp = target_dir / f"_tmp_pixabay_{hit.get('id', idx)}.mp4"
-            if _download_file(medium, raw_tmp, referer="https://pixabay.com/"):
-                ok = (
-                    _transcode_bg_9x16(raw_tmp, dest, max_sec=14)
-                    if as_background_9x16
-                    else _transcode_sub_clip(raw_tmp, dest, loop_small=False, max_sec=6.5)
-                )
+            try:
+                if _download_file(medium, raw_tmp, referer="https://pixabay.com/"):
+                    ok = (
+                        _transcode_bg_9x16(raw_tmp, dest, max_sec=14)
+                        if as_background_9x16
+                        else _transcode_sub_clip(raw_tmp, dest, loop_small=False, max_sec=6.5)
+                    )
+                    if ok:
+                        saved += 1
+            finally:
                 raw_tmp.unlink(missing_ok=True)
-                if ok:
-                    saved += 1
     return saved
 
 

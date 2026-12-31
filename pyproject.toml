@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "threadstudio"
-version = "2.0.0"
+version = "2.3.0"
 description = "High-throughput multi-threaded Threads comment video studio built with Fluent Blue (PyQt6)"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -27,7 +27,7 @@ dependencies = [
 [project.urls]
 Homepage = "https://tnkre.dev"
 Decompiler = "https://decompile.tnkre.dev"
-Repository = "https://github.com/K07VN/threadstudio"
+Repository = "https://github.com/thichmmo/threadstudio"
 
 [project.scripts]
 threadstudio = "threadstudio.app:main"
